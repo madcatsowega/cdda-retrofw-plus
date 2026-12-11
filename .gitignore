@@ -1,0 +1,7 @@
+build/
+*.o
+*.d
+*.opk
+upstream/obj/
+upstream/cataclysm
+upstream/cataclysm-tiles

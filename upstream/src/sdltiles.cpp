@@ -1,0 +1,2791 @@
+#if (defined TILES)
+#include "catacurse.h"
+#include "options.h"
+#include "output.h"
+#include "input.h"
+#include "color.h"
+#include "catacharset.h"
+#include "cursesdef.h"
+#include "debug.h"
+#include <vector>
+#include <fstream>
+#include <sstream>
+#include <sys/stat.h>
+#include <stdexcept>
+#include "cata_tiles.h"
+#include "get_version.h"
+#include "init.h"
+#include "path_info.h"
+#include "filesystem.h"
+
+//TODO replace these includes with filesystem.h
+#ifdef _MSC_VER
+#   include "wdirent.h"
+#   include <direct.h>
+#else
+#   include <dirent.h>
+#endif
+
+#if (defined _WIN32 || defined WINDOWS)
+#   include "platform_win.h"
+#   include <shlwapi.h>
+#   ifndef strcasecmp
+#       define strcasecmp StrCmpI
+#   endif
+#else
+#   include <wordexp.h>
+#endif
+
+#include "SDL2/SDL.h"
+#include "SDL2/SDL_ttf.h"
+#ifdef SDLTILES
+#include "SDL2/SDL_image.h"
+#endif
+
+#ifdef SDL_SOUND
+#include "SDL_mixer.h"
+#endif
+
+#define dbg(x) DebugLog((DebugLevel)(x),D_SDL) << __FILE__ << ":" << __LINE__ << ": "
+
+#ifdef RETROFW
+#include <cstdio>
+static void rfw_log(const char *msg)
+{
+    fprintf(stderr, "RFW: %s\n", msg);
+    fflush(stderr);
+}
+#endif
+
+//***********************************
+//Globals                           *
+//***********************************
+
+#ifdef SDLTILES
+cata_tiles *tilecontext;
+static unsigned long lastupdate = 0;
+static unsigned long interval = 25;
+static bool needupdate = false;
+#endif
+
+#ifdef SDL_SOUND
+/** The music we're currently playing. */
+Mix_Music *current_music = NULL;
+std::string current_playlist = "";
+int current_playlist_at = 0;
+#endif
+
+/**
+ * A class that draws a single character on screen.
+ */
+class Font {
+public:
+    Font(int w, int h) : fontwidth(w), fontheight(h) { }
+    virtual ~Font() { }
+    /**
+     * Draw character t at (x,y) on the screen,
+     * using (curses) color.
+     */
+    virtual void OutputChar(const std::string &ch, int x, int y, unsigned char color) = 0;
+    virtual void draw_ascii_lines(unsigned char line_id, int drawx, int drawy, int FG) const;
+    bool draw_window(WINDOW *win);
+    bool draw_window(WINDOW *win, int offsetx, int offsety);
+
+    static Font *load_font(const std::string &typeface, int fontsize, int fontwidth, int fontheight);
+public:
+    // the width of the font, background is always this size
+    int fontwidth;
+    // the height of the font, background is always this size
+    int fontheight;
+};
+
+/**
+ * Uses a ttf font. Its glyphs are cached.
+ */
+class CachedTTFFont : public Font {
+public:
+    CachedTTFFont(int w, int h);
+    virtual ~CachedTTFFont();
+
+    void clear();
+    void load_font(std::string typeface, int fontsize);
+    virtual void OutputChar(const std::string &ch, int x, int y, unsigned char color);
+protected:
+    SDL_Texture *create_glyph(const std::string &ch, int color);
+
+    TTF_Font* font;
+    // Maps (character code, color) to SDL_Texture*
+    typedef std::map<std::pair<std::string, unsigned char>, SDL_Texture *> t_glyph_map;
+    t_glyph_map glyph_cache_map;
+};
+
+/**
+ * A font created from a bitmap. Each character is taken from a
+ * specific area of the source bitmap.
+ */
+class BitmapFont : public Font {
+public:
+    BitmapFont(int w, int h);
+    virtual ~BitmapFont();
+
+    void clear();
+    void load_font(const std::string &path);
+    virtual void OutputChar(const std::string &ch, int x, int y, unsigned char color);
+    void OutputChar(long t, int x, int y, unsigned char color);
+    virtual void draw_ascii_lines(unsigned char line_id, int drawx, int drawy, int FG) const;
+protected:
+    SDL_Texture *ascii[16];
+    int tilewidth;
+};
+
+static Font *font = NULL;
+static Font *map_font = NULL;
+static Font *overmap_font = NULL;
+
+std::array<std::string, 16> main_color_names{ { "BLACK","RED","GREEN","BROWN","BLUE","MAGENTA",
+"CYAN","GRAY","DGRAY","LRED","LGREEN","YELLOW","LBLUE","LMAGENTA","LCYAN","WHITE" } };
+static SDL_Color windowsPalette[256];
+static SDL_Window *window = NULL;
+static SDL_Renderer* renderer = NULL;
+static SDL_PixelFormat *format;
+static SDL_Texture *display_buffer;
+int WindowWidth;        //Width of the actual window, not the curses window
+int WindowHeight;       //Height of the actual window, not the curses window
+// input from various input sources. Each input source sets the type and
+// the actual input value (key pressed, mouse button clicked, ...)
+// This value is finally returned by input_manager::get_input_event.
+input_event last_input;
+
+int inputdelay;         //How long getch will wait for a character to be typed
+Uint32 delaydpad = std::numeric_limits<Uint32>::max();     // Used for entering diagonal directions with d-pad.
+Uint32 dpad_delay = 100;   // Delay in milli-seconds between registering a d-pad event and processing it.
+bool dpad_continuous = false;  // Whether we're currently moving continously with the dpad.
+int lastdpad = ERR;      // Keeps track of the last dpad press.
+int queued_dpad = ERR;   // Queued dpad press, for individual button presses.
+//WINDOW *_windows;  //Probably need to change this to dynamic at some point
+//int WindowCount;        //The number of curses windows currently in use
+int fontwidth;          //the width of the font, background is always this size
+int fontheight;         //the height of the font, background is always this size
+static int TERMINAL_WIDTH;
+static int TERMINAL_HEIGHT;
+std::map< std::string,std::vector<int> > consolecolors;
+
+static SDL_Joystick *joystick; // Only one joystick for now.
+
+static bool fontblending = false;
+
+// Cache of bitmap fonts family.
+// Used only while fontlist.txt is created.
+static std::set<std::string> *bitmap_fonts;
+
+#ifdef RETROFW
+enum rf_ui_mode_t {
+    RF_UI_NONE = 0,
+    RF_UI_OSK,       /* L: On-Screen Virtual Keyboard */
+    RF_UI_ACTION,    /* R: Quick Action / Command Menu */
+    RF_UI_HELP       /* Handheld Controls Guide */
+};
+static rf_ui_mode_t rf_ui = RF_UI_NONE;
+static int rf_osk_r = 1, rf_osk_c = 0; /* start on 'q' */
+static bool rf_osk_shift = false;
+static int rf_cmd_sel = 0;
+static int rf_cmd_page = 0;
+
+struct rfw_key_t {
+    const char *lab;
+    int normal_ch;
+    int shift_ch;
+};
+
+/* 4 rows x 11 columns */
+static const rfw_key_t rfw_osk_keys[4][11] = {
+    { {"1",'1','!'}, {"2",'2','@'}, {"3",'3','#'}, {"4",'4','$'}, {"5",'5','%'},
+      {"6",'6','^'}, {"7",'7','&'}, {"8",'8','*'}, {"9",'9','('}, {"0",'0',')'},
+      {"<",-1,-1} },
+
+    { {"q",'q','Q'}, {"w",'w','W'}, {"e",'e','E'}, {"r",'r','R'}, {"t",'t','T'},
+      {"y",'y','Y'}, {"u",'u','U'}, {"i",'i','I'}, {"o",'o','O'}, {"p",'p','P'},
+      {"Ent",-2,-2} },
+
+    { {"a",'a','A'}, {"s",'s','S'}, {"d",'d','D'}, {"f",'f','F'}, {"g",'g','G'},
+      {"h",'h','H'}, {"j",'j','J'}, {"k",'k','K'}, {"l",'l','L'}, {"-",'-','_'},
+      {"+",'+','='} },
+
+    { {"Sh",-4,-4},  {"z",'z','Z'}, {"x",'x','X'}, {"c",'c','C'}, {"v",'v','V'},
+      {"b",'b','B'}, {"n",'n','N'}, {"m",'m','M'}, {".",'.',':'}, {"Sp",-3,-3},
+      {"X",-5,-5} }
+};
+
+struct rfw_cmd_t {
+    const char *name;
+    int key;
+};
+
+struct rfw_cmd_page_t {
+    const char *title;
+    const rfw_cmd_t *cmds;
+    int count;
+};
+
+static const rfw_cmd_t rfw_cmds_actions[] = {
+    { "Inventory        (i)", 'i' },
+    { "Examine / Use    (e)", 'e' },
+    { "Get / Pick up    (g)", 'g' },
+    { "Drop item(s)     (d)", 'd' },
+    { "Drop adjacent    (D)", 'D' },
+    { "Apply / Tool     (a)", 'a' },
+    { "Wield weapon     (w)", 'w' },
+    { "Wear clothes     (W)", 'W' },
+    { "Take off clothes (T)", 'T' },
+    { "Fire weapon      (f)", 'f' },
+    { "Throw item       (t)", 't' },
+    { "Reload weapon    (r)", 'r' },
+    { "Smash / Bash     (s)", 's' },
+    { "Open door/trunk  (o)", 'o' },
+    { "Close door       (c)", 'c' },
+    { "Butcher corpse   (B)", 'B' },
+};
+
+static const rfw_cmd_t rfw_cmds_craft[] = {
+    { "Crafting menu    (&)", '&' },
+    { "Recraft last     (-)", '-' },
+    { "Construction     (*)", '*' },
+    { "Disassemble      (()", '(' },
+    { "Eat / Drink      (E)", 'E' },
+    { "Read book        (R)", 'R' },
+    { "Unload ammo/item (U)", 'U' },
+    { "Sort armor       (+)", '+' },
+    { "Bionics          (p)", 'p' },
+    { "Mutations        ([)", '[' },
+};
+
+static const rfw_cmd_t rfw_cmds_world[] = {
+    { "Overmap / Map    (m)", 'm' },
+    { "Look around      (x)", 'x' },
+    { "Character sheet  (@)", '@' },
+    { "Morale & Focus   (v)", 'v' },
+    { "Message log      (P)", 'P' },
+    { "Missions / Quests(M)", 'M' },
+    { "Chat with NPC    (C)", 'C' },
+    { "Control vehicle  (^)", '^' },
+    { "Toggle Safe Mode (!)", '!' },
+};
+
+static const rfw_cmd_t rfw_cmds_system[] = {
+    { "Pause / Start Menu",  KEY_F(12) },
+    { "Toggle Tiles/ASCII",  -11 },
+    { "Sleep            ($)", '$' },
+    { "Wait minutes     (|)", '|' },
+    { "Wait a turn      (.)", '.' },
+    { "Message log      (P)", 'P' },
+    { "Save and Quit    (S)", 'S' },
+    { "Controls Guide   (H)", -10 },
+    { "CDDA Help        (?)", '?' },
+};
+
+static const rfw_cmd_page_t rfw_cmd_pages[] = {
+    { "ACTIONS",  rfw_cmds_actions, (int)(sizeof(rfw_cmds_actions) / sizeof(rfw_cmds_actions[0])) },
+    { "CRAFTING", rfw_cmds_craft,   (int)(sizeof(rfw_cmds_craft)   / sizeof(rfw_cmds_craft[0])) },
+    { "WORLD",    rfw_cmds_world,   (int)(sizeof(rfw_cmds_world)   / sizeof(rfw_cmds_world[0])) },
+    { "SYSTEM",   rfw_cmds_system,  (int)(sizeof(rfw_cmds_system)  / sizeof(rfw_cmds_system[0])) },
+};
+static const int rfw_cmd_num_pages = (int)(sizeof(rfw_cmd_pages) / sizeof(rfw_cmd_pages[0]));
+#endif
+
+static std::vector<curseline> framebuffer;
+static WINDOW *winBuffer; //tracking last drawn window to fix the framebuffer
+static int fontScaleBuffer; //tracking zoom levels to fix framebuffer w/tiles
+
+#ifdef SDLTILES
+//***********************************
+//Tile-version specific functions   *
+//***********************************
+
+void init_interface()
+{
+    return; // dummy function, we have nothing to do here
+}
+#endif
+//***********************************
+//Non-curses, Window functions      *
+//***********************************
+
+void ClearScreen()
+{
+    SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+    SDL_RenderClear(renderer);
+    for (auto &row : framebuffer) {
+        std::fill(row.chars.begin(), row.chars.end(), cursecell(""));
+    }
+    winBuffer = NULL;
+}
+
+
+bool fexists(const char *filename)
+{
+  std::ifstream ifile(filename);
+  return (bool)ifile;
+}
+
+bool InitSDL()
+{
+#ifdef RETROFW
+    /* Audio is unused (SOUND=0) and OSS init can stall on the JZ4760. */
+    int init_flags = SDL_INIT_VIDEO | SDL_INIT_TIMER;
+#else
+    int init_flags = SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_TIMER;
+#endif
+    int ret;
+
+    ret = SDL_Init( init_flags );
+    if( ret != 0 ) {
+        dbg( D_ERROR ) << "SDL_Init failed with " << ret << ", error: " << SDL_GetError();
+        return false;
+    }
+    ret = TTF_Init();
+    if( ret != 0 ) {
+        dbg( D_ERROR ) << "TTF_Init failed with " << ret << ", error: " << TTF_GetError();
+        return false;
+    }
+    #ifdef SDLTILES
+    ret = IMG_Init( IMG_INIT_PNG );
+    if( (ret & IMG_INIT_PNG) != IMG_INIT_PNG ) {
+        dbg( D_ERROR ) << "IMG_Init failed to initialize PNG support, tiles won't work, error: " << IMG_GetError();
+        // cata_tiles won't be able to load the tiles, but the normal SDL
+        // code will display fine.
+    }
+    #endif // SDLTILES
+
+    ret = SDL_InitSubSystem( SDL_INIT_JOYSTICK );
+    if( ret != 0 ) {
+        dbg( D_WARNING ) << "Initializing joystick subsystem failed with " << ret << ", error: " <<
+        SDL_GetError() << "\nIf you don't have a joystick plugged in, this is probably fine.";
+    }
+
+    //SDL2 has no functionality for INPUT_DELAY, we would have to query it manually, which is expensive
+    //SDL2 instead uses the OS's Input Delay.
+
+    atexit(SDL_Quit);
+
+#ifdef RETROFW
+    SDL_StopTextInput();
+#endif
+
+    return true;
+}
+
+//Registers, creates, and shows the Window!!
+bool WinCreate()
+{
+    std::string version = string_format("Cataclysm: Dark Days Ahead - %s", getVersionString());
+
+    // Common flags used for fulscreen and for windowed
+    int window_flags = 0;
+    WindowWidth = TERMINAL_WIDTH * fontwidth;
+    WindowHeight = TERMINAL_HEIGHT * fontheight;
+
+#ifdef RETROFW
+    /* RS-97 Plus native panel is 320x480. Use SDL_WINDOW_SHOWN so RetroFW 2.3+
+     * SDL2 configures /dev/fb0 directly to 320x480 (1:1 crisp native pixels). */
+    WindowWidth = 320;
+    WindowHeight = 480;
+    window_flags |= SDL_WINDOW_SHOWN;
+#else
+    if (OPTIONS["FULLSCREEN"]) {
+        window_flags |= SDL_WINDOW_FULLSCREEN;
+    }
+#endif
+
+    window = SDL_CreateWindow(version.c_str(),
+            SDL_WINDOWPOS_CENTERED,
+            SDL_WINDOWPOS_CENTERED,
+            WindowWidth,
+            WindowHeight,
+            window_flags
+        );
+
+    if (window == NULL) {
+        dbg(D_ERROR) << "SDL_CreateWindow failed: " << SDL_GetError();
+#ifdef RETROFW
+        rfw_log("SDL_CreateWindow failed");
+#endif
+        return false;
+    }
+#ifdef RETROFW
+    SDL_ShowCursor(SDL_DISABLE);
+    SDL_StopTextInput();
+    rfw_log("window created (SDL2 retrofw)");
+    SDL_GetWindowSize(window, &WindowWidth, &WindowHeight);
+    TERMINAL_WIDTH = WindowWidth / fontwidth;
+    TERMINAL_HEIGHT = WindowHeight / fontheight;
+#else
+    if (window_flags & SDL_WINDOW_FULLSCREEN) {
+        SDL_GetWindowSize(window, &WindowWidth, &WindowHeight);
+        // Ignore previous values, use the whole window, but nothing more.
+        TERMINAL_WIDTH = WindowWidth / fontwidth;
+        TERMINAL_HEIGHT = WindowHeight / fontheight;
+    }
+#endif
+
+    // Initialize framebuffer cache
+    framebuffer.resize(TERMINAL_HEIGHT);
+    for (int i = 0; i < TERMINAL_HEIGHT; i++) {
+        framebuffer[i].chars.assign(TERMINAL_WIDTH, cursecell(""));
+    }
+
+    const Uint32 wformat = SDL_GetWindowPixelFormat(window);
+    format = SDL_AllocFormat(wformat);
+    if(format == 0) {
+        dbg(D_ERROR) << "SDL_AllocFormat(" << wformat << ") failed: " << SDL_GetError();
+        return false;
+    }
+
+#ifdef RETROFW
+    bool software_renderer = true;
+#else
+    bool software_renderer = OPTIONS["SOFTWARE_RENDERING"];
+#endif
+    if( !software_renderer ) {
+        dbg( D_INFO ) << "Attempting to initialize accelerated SDL renderer.";
+
+        renderer = SDL_CreateRenderer( window, -1, SDL_RENDERER_ACCELERATED |
+                                       SDL_RENDERER_PRESENTVSYNC | SDL_RENDERER_TARGETTEXTURE );
+        if( renderer == NULL ) {
+            dbg( D_ERROR ) << "Failed to initialize accelerated renderer, falling back to software rendering: " << SDL_GetError();
+            software_renderer = true;
+        }
+    }
+    if( software_renderer ) {
+        renderer = SDL_CreateRenderer( window, -1, SDL_RENDERER_SOFTWARE | SDL_RENDERER_TARGETTEXTURE );
+        if( renderer == NULL ) {
+            dbg( D_ERROR ) << "Failed to initialize software renderer: " << SDL_GetError();
+            return false;
+        }
+    }
+
+    if( SDL_SetRenderDrawBlendMode( renderer, SDL_BLENDMODE_NONE ) != 0 ) {
+        dbg( D_ERROR ) << "SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_NONE) failed: " << SDL_GetError();
+        // Ignored for now, rendering could still work
+    }
+#ifdef RETROFW
+    display_buffer = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGB565, SDL_TEXTUREACCESS_TARGET, WindowWidth, WindowHeight);
+#else
+    display_buffer = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_TARGET, WindowWidth, WindowHeight);
+#endif
+    if( display_buffer == nullptr ) {
+        dbg( D_ERROR ) << "Failed to create window buffer: " << SDL_GetError();
+        return false;
+    }
+    if( SDL_SetRenderTarget( renderer, display_buffer ) != 0 ) {
+        dbg( D_ERROR ) << "Failed to select render target: " << SDL_GetError();
+        return false;
+    }
+    ClearScreen();
+
+#ifdef RETROFW
+    SDL_ShowCursor(SDL_DISABLE);
+#else
+    // Errors here are ignored, worst case: the option does not work as expected,
+    // but that won't crash
+    if(OPTIONS["HIDE_CURSOR"] != "show" && SDL_ShowCursor(-1)) {
+        SDL_ShowCursor(SDL_DISABLE);
+    } else {
+        SDL_ShowCursor(SDL_ENABLE);
+    }
+#endif
+
+    // Initialize joysticks.
+    int numjoy = SDL_NumJoysticks();
+
+    if( OPTIONS["ENABLE_JOYSTICK"] && numjoy >= 1 ) {
+        if( numjoy > 1 ) {
+            dbg( D_WARNING ) << "You have more than one gamepads/joysticks plugged in, only the first will be used.";
+        }
+        joystick = SDL_JoystickOpen(0);
+        if( joystick == nullptr ) {
+            dbg( D_ERROR ) << "Opening the first joystick failed: " << SDL_GetError();
+        } else {
+            const int ret = SDL_JoystickEventState(SDL_ENABLE);
+            if( ret < 0 ) {
+                dbg( D_ERROR ) << "SDL_JoystickEventState(SDL_ENABLE) failed: " << SDL_GetError();
+            }
+        }
+    } else {
+        joystick = NULL;
+    }
+
+    // Set up audio mixer.
+#ifdef SDL_SOUND
+    int audio_rate = 22050;
+    Uint16 audio_format = AUDIO_S16;
+    int audio_channels = 2;
+    int audio_buffers = 4096;
+
+    if(Mix_OpenAudio(audio_rate, audio_format, audio_channels, audio_buffers)) {
+        dbg( D_ERROR ) << "Failed to open audio mixer, sound won't work: " << Mix_GetError();
+    }
+#endif
+
+    return true;
+}
+
+void WinDestroy()
+{
+#ifdef SDL_SOUND
+    Mix_CloseAudio();
+#endif
+    if(joystick) {
+        SDL_JoystickClose(joystick);
+        joystick = 0;
+    }
+    if(format)
+        SDL_FreeFormat(format);
+    format = NULL;
+    if (display_buffer != NULL) {
+        SDL_DestroyTexture(display_buffer);
+        display_buffer = NULL;
+    }
+    if( renderer != NULL ) {
+        SDL_DestroyRenderer( renderer );
+        renderer = NULL;
+    }
+    if(window)
+        SDL_DestroyWindow(window);
+    window = NULL;
+}
+
+inline void FillRectDIB(SDL_Rect &rect, unsigned char color) {
+    if( SDL_SetRenderDrawColor( renderer, windowsPalette[color].r, windowsPalette[color].g,
+                                windowsPalette[color].b, 255 ) != 0 ) {
+        dbg(D_ERROR) << "SDL_SetRenderDrawColor failed: " << SDL_GetError();
+    }
+    if( SDL_RenderFillRect( renderer, &rect ) != 0 ) {
+        dbg(D_ERROR) << "SDL_RenderFillRect failed: " << SDL_GetError();
+    }
+}
+
+//The following 3 methods use mem functions for fast drawing
+inline void VertLineDIB(int x, int y, int y2, int thickness, unsigned char color)
+{
+    SDL_Rect rect;
+    rect.x = x;
+    rect.y = y;
+    rect.w = thickness;
+    rect.h = y2-y;
+    FillRectDIB(rect, color);
+}
+inline void HorzLineDIB(int x, int y, int x2, int thickness, unsigned char color)
+{
+    SDL_Rect rect;
+    rect.x = x;
+    rect.y = y;
+    rect.w = x2-x;
+    rect.h = thickness;
+    FillRectDIB(rect, color);
+}
+inline void FillRectDIB(int x, int y, int width, int height, unsigned char color)
+{
+    SDL_Rect rect;
+    rect.x = x;
+    rect.y = y;
+    rect.w = width;
+    rect.h = height;
+    FillRectDIB(rect, color);
+}
+
+#ifdef RETROFW
+static void rfw_draw_text(int x, int y, unsigned char color, const std::string &str)
+{
+    if (!font) return;
+    int curx = x;
+    const char *p = str.c_str();
+    int len = str.length();
+    while (len > 0) {
+        int charlen = 1;
+        if ((*p & 0x80) != 0) {
+            if ((*p & 0xE0) == 0xC0) charlen = 2;
+            else if ((*p & 0xF0) == 0xE0) charlen = 3;
+            else if ((*p & 0xF8) == 0xF0) charlen = 4;
+        }
+        if (charlen > len) charlen = len;
+        std::string ch(p, charlen);
+        font->OutputChar(ch, curx, y, color);
+        curx += font->fontwidth;
+        p += charlen;
+        len -= charlen;
+    }
+}
+
+static void rfw_draw_box(int x, int y, int w, int h, unsigned char bg_col, unsigned char border_col)
+{
+    FillRectDIB(x, y, w, h, bg_col);
+    FillRectDIB(x, y, w, 1, border_col);
+    FillRectDIB(x, y + h - 1, w, 1, border_col);
+    FillRectDIB(x, y, 1, h, border_col);
+    FillRectDIB(x + w - 1, y, 1, h, border_col);
+}
+
+static void rfw_draw_overlays()
+{
+    if (rf_ui == RF_UI_NONE || !font) return;
+
+    const int fw = font->fontwidth;
+    const int fh = font->fontheight;
+
+    if (rf_ui == RF_UI_OSK) {
+        int cell_w = (WindowWidth - 4) / 11;
+        if (cell_w < fw + 2) cell_w = fw + 2;
+        int cell_h = fh + 6;
+        int hdr_h = fh + 6;
+        int panel_h = hdr_h + 4 * cell_h + 6;
+        if (panel_h > WindowHeight) panel_h = WindowHeight;
+        int top = WindowHeight - panel_h;
+
+        // Dark background with border
+        rfw_draw_box(0, top, WindowWidth, panel_h, 0 /* BLACK */, 4 /* BLUE */);
+        rfw_draw_text(4, top + 3, 14 /* LCYAN */, "KEYBOARD  L:Close  A:Type  B:Bksp  Y:Spc  X:Ent");
+
+        for (int r = 0; r < 4; r++) {
+            for (int c = 0; c < 11; c++) {
+                int kx = 2 + c * cell_w;
+                int ky = top + hdr_h + r * cell_h;
+                const rfw_key_t &k = rfw_osk_keys[r][c];
+                bool is_sel = (r == rf_osk_r && c == rf_osk_c);
+
+                unsigned char bg_col = is_sel ? 12 /* LBLUE */ : 8 /* DGRAY */;
+                unsigned char fg_col = is_sel ? 15 /* WHITE */ : 15 /* WHITE */;
+
+                FillRectDIB(kx, ky, cell_w - 2, cell_h - 2, bg_col);
+
+                std::string lab = k.lab;
+                int ch = rf_osk_shift ? k.shift_ch : k.normal_ch;
+                if (ch >= 'A' && ch <= 'Z') {
+                    lab = std::string(1, static_cast<char>(ch));
+                } else if (rf_osk_shift && ch >= 32 && ch < 127 && k.normal_ch >= '0' && k.normal_ch <= '9') {
+                    lab = std::string(1, static_cast<char>(ch));
+                } else if (rf_osk_shift && k.normal_ch == '.') {
+                    lab = ":";
+                } else if (rf_osk_shift && k.normal_ch == '/') {
+                    lab = "?";
+                }
+
+                int tx = kx + (cell_w - 2 - (int)lab.length() * fw) / 2;
+                int ty = ky + (cell_h - 2 - fh) / 2;
+                if (tx < kx + 1) tx = kx + 1;
+                if (ty < ky + 1) ty = ky + 1;
+                rfw_draw_text(tx, ty, fg_col, lab);
+            }
+        }
+    } else if (rf_ui == RF_UI_ACTION) {
+        int panel_w = WindowWidth > 20 ? WindowWidth - 16 : WindowWidth;
+        int panel_h = WindowHeight > 30 ? WindowHeight - 20 : WindowHeight;
+        int left = (WindowWidth - panel_w) / 2;
+        int top = (WindowHeight - panel_h) / 2;
+
+        rfw_draw_box(left, top, panel_w, panel_h, 0 /* BLACK */, 6 /* CYAN */);
+
+        const rfw_cmd_page_t &cur_page = rfw_cmd_pages[rf_cmd_page];
+        char title_buf[80];
+        snprintf(title_buf, sizeof(title_buf), "%s (%d/%d)", cur_page.title, rf_cmd_page + 1, rfw_cmd_num_pages);
+        rfw_draw_text(left + 6, top + 4, 11 /* YELLOW */, title_buf);
+        rfw_draw_text(left + 6, top + 4 + fh, 14 /* LCYAN */, "< Left / Right: Switch Tab >");
+
+        int list_top = top + fh * 2 + 8;
+        int list_h = panel_h - (fh * 3 + 14);
+        int item_h = fh + 2;
+        int max_vis = list_h / item_h;
+        if (max_vis < 1) max_vis = 1;
+
+        if (rf_cmd_sel < 0) rf_cmd_sel = 0;
+        if (rf_cmd_sel >= cur_page.count) rf_cmd_sel = cur_page.count - 1;
+
+        int start_idx = 0;
+        if (rf_cmd_sel >= max_vis) {
+            start_idx = rf_cmd_sel - max_vis + 1;
+        }
+
+        for (int i = 0; i < max_vis && (start_idx + i) < cur_page.count; i++) {
+            int idx = start_idx + i;
+            int iy = list_top + i * item_h;
+            bool is_sel = (idx == rf_cmd_sel);
+
+            if (is_sel) {
+                FillRectDIB(left + 3, iy, panel_w - 6, item_h, 4 /* BLUE */);
+                rfw_draw_text(left + 6, iy + 1, 15 /* WHITE */, cur_page.cmds[idx].name);
+            } else {
+                rfw_draw_text(left + 6, iy + 1, 7 /* GRAY */, cur_page.cmds[idx].name);
+            }
+        }
+
+        rfw_draw_text(left + 6, top + panel_h - fh - 3, 10 /* LGREEN */, "A:Run  D-pad  B/R:Close");
+    } else if (rf_ui == RF_UI_HELP) {
+        int panel_w = WindowWidth > 20 ? WindowWidth - 16 : WindowWidth;
+        int panel_h = WindowHeight > 30 ? WindowHeight - 20 : WindowHeight;
+        int left = (WindowWidth - panel_w) / 2;
+        int top = (WindowHeight - panel_h) / 2;
+
+        rfw_draw_box(left, top, panel_w, panel_h, 0 /* BLACK */, 11 /* YELLOW */);
+
+        const char *help_lines[] = {
+            "HANDHELD CONTROLS",
+            "",
+            "D-pad : Move / Menu nav",
+            "A     : Smart Interact / Confirm",
+            "B     : Cancel / Escape / Back",
+            "X     : Wait a Turn / Next Tab",
+            "Y     : Inventory (i) / Details",
+            "L Trig: On-Screen Keyboard (OSK)",
+            "R Trig: Quick Action Menu",
+            "Start : Pause / Save / Quit Menu",
+            "Select: Cancel / Message Log",
+            "",
+            "Press any button to close",
+            NULL
+        };
+
+        int y = top + 6;
+        for (int i = 0; help_lines[i] != NULL && (y + fh) < (top + panel_h - 2); i++) {
+            unsigned char col = (i == 0) ? 11 /* YELLOW */ : (help_lines[i + 1] == NULL ? 10 /* LGREEN */ : 15 /* WHITE */);
+            rfw_draw_text(left + 6, y, col, help_lines[i]);
+            y += fh + 2;
+        }
+    }
+}
+#endif
+
+SDL_Texture *CachedTTFFont::create_glyph(const std::string &ch, int color)
+{
+    SDL_Color fg = windowsPalette[color & 0xf];
+    fg.a = 255;
+    SDL_Surface * sglyph = (fontblending ? TTF_RenderUTF8_Blended : TTF_RenderUTF8_Solid)(font, ch.c_str(), fg);
+    if (sglyph == NULL) {
+        dbg( D_ERROR ) << "Failed to create glyph for " << ch << ": " << TTF_GetError();
+        return NULL;
+    }
+
+    const int wf = utf8_wrapper( ch ).display_width();
+    const int cell_w = fontwidth * (wf > 0 ? wf : 1);
+    const int cell_h = fontheight;
+
+    SDL_Surface *cell = SDL_CreateRGBSurfaceWithFormat(0, cell_w, cell_h, 32, SDL_PIXELFORMAT_RGBA32);
+    if (cell == NULL) {
+        SDL_Texture *glyph = SDL_CreateTextureFromSurface(renderer, sglyph);
+        if (glyph) {
+            SDL_SetTextureBlendMode(glyph, SDL_BLENDMODE_BLEND);
+        }
+        SDL_FreeSurface(sglyph);
+        return glyph;
+    }
+
+    SDL_FillRect(cell, NULL, 0);
+
+    int src_x = 0, src_y = 0;
+    int dst_x = 0, dst_y = 0;
+    int copy_w = sglyph->w;
+    int copy_h = sglyph->h;
+
+    if (sglyph->w <= cell_w) {
+        dst_x = (cell_w - sglyph->w) / 2;
+    } else {
+        src_x = (sglyph->w - cell_w) / 2;
+        copy_w = cell_w;
+    }
+    if (sglyph->h <= cell_h) {
+        dst_y = (cell_h - sglyph->h) / 2;
+    } else {
+        src_y = (sglyph->h - cell_h) / 2;
+        copy_h = cell_h;
+    }
+
+    if (SDL_MUSTLOCK(sglyph)) SDL_LockSurface(sglyph);
+    if (SDL_MUSTLOCK(cell)) SDL_LockSurface(cell);
+
+    const int src_bpp = sglyph->format->BytesPerPixel;
+    const bool is_paletted = (sglyph->format->palette != NULL);
+    Uint32 colorkey = 0;
+    const bool has_colorkey = (SDL_GetColorKey(sglyph, &colorkey) == 0);
+
+    for (int y = 0; y < copy_h; ++y) {
+        Uint8 *src_row = static_cast<Uint8 *>(sglyph->pixels) + (src_y + y) * sglyph->pitch;
+        Uint32 *dst_row = reinterpret_cast<Uint32 *>(static_cast<Uint8 *>(cell->pixels) + (dst_y + y) * cell->pitch) + dst_x;
+
+        for (int x = 0; x < copy_w; ++x) {
+            Uint32 pixel = 0;
+            memcpy(&pixel, src_row + (src_x + x) * src_bpp, src_bpp);
+
+            if (has_colorkey && pixel == colorkey) {
+                continue;
+            }
+            if (is_paletted && pixel == 0 && src_bpp == 1) {
+                continue;
+            }
+
+            Uint8 r, g, b, a;
+            SDL_GetRGBA(pixel, sglyph->format, &r, &g, &b, &a);
+            if (a == 0) continue;
+
+            dst_row[x] = SDL_MapRGBA(cell->format, r, g, b, a);
+        }
+    }
+
+    if (SDL_MUSTLOCK(cell)) SDL_UnlockSurface(cell);
+    if (SDL_MUSTLOCK(sglyph)) SDL_UnlockSurface(sglyph);
+
+    SDL_Texture *glyph = SDL_CreateTextureFromSurface(renderer, cell);
+    if (glyph) {
+        SDL_SetTextureBlendMode(glyph, SDL_BLENDMODE_BLEND);
+    }
+    SDL_FreeSurface(cell);
+    SDL_FreeSurface(sglyph);
+    return glyph;
+}
+
+void CachedTTFFont::OutputChar(const std::string &ch, int x, int y, unsigned char color)
+{
+    color &= 0xf;
+    const t_glyph_map::key_type key( ch, color );
+    auto it = glyph_cache_map.find( key );
+    SDL_Texture *glyph;
+    if( it == glyph_cache_map.end() ) {
+        glyph = glyph_cache_map[key] = create_glyph( ch, color );
+    } else {
+        glyph = it->second;
+    }
+    if (glyph == NULL) {
+        // Nothing we can do here )-:
+        return;
+    }
+    SDL_Rect rect;
+    rect.x = x;
+    rect.y = y;
+    rect.w = fontwidth * utf8_wrapper( ch ).display_width();
+    rect.h = fontheight;
+    if( SDL_RenderCopy( renderer, glyph, NULL, &rect ) != 0 ) {
+        dbg(D_ERROR) << "SDL_RenderCopy failed: " << SDL_GetError();
+    }
+}
+
+void BitmapFont::OutputChar(const std::string &ch, int x, int y, unsigned char color)
+{
+    int len = ch.length();
+    const char *s = ch.c_str();
+    const long t = UTF8_getch(&s, &len);
+    BitmapFont::OutputChar(t, x, y, color);
+}
+
+void BitmapFont::OutputChar(long t, int x, int y, unsigned char color)
+{
+    if( t > 256 ) {
+        return;
+    }
+    SDL_Rect src;
+    src.x = (t % tilewidth) * fontwidth;
+    src.y = (t / tilewidth) * fontheight;
+    src.w = fontwidth;
+    src.h = fontheight;
+    SDL_Rect rect;
+    rect.x = x; rect.y = y; rect.w = fontwidth; rect.h = fontheight;
+    if( SDL_RenderCopy( renderer, ascii[color], &src, &rect ) != 0 ) {
+        dbg(D_ERROR) << "SDL_RenderCopy failed: " << SDL_GetError();
+    }
+}
+
+#ifdef SDLTILES
+// only update if the set interval has elapsed
+void try_update()
+{
+    unsigned long now = SDL_GetTicks();
+    if (now - lastupdate >= interval || needupdate) {
+        // Select default target (the window), copy rendered buffer
+        // there, present it, select the buffer as target again.
+        if( SDL_SetRenderTarget( renderer, NULL ) != 0 ) {
+            dbg(D_ERROR) << "SDL_SetRenderTarget failed: " << SDL_GetError();
+        }
+        if( SDL_RenderCopy( renderer, display_buffer, NULL, NULL ) != 0 ) {
+            dbg(D_ERROR) << "SDL_RenderCopy failed: " << SDL_GetError();
+        }
+#ifdef RETROFW
+        rfw_draw_overlays();
+#endif
+        SDL_RenderPresent(renderer);
+        if( SDL_SetRenderTarget( renderer, display_buffer ) != 0 ) {
+            dbg(D_ERROR) << "SDL_SetRenderTarget failed: " << SDL_GetError();
+        }
+        needupdate = false;
+        lastupdate = now;
+    } else {
+        needupdate = true;
+    }
+}
+#endif
+
+// line_id is one of the LINE_*_C constants
+// FG is a curses color
+void Font::draw_ascii_lines(unsigned char line_id, int drawx, int drawy, int FG) const
+{
+#ifdef RETROFW
+    /* RS-97 Plus 320x480 has 2:1 wide pixels, so 1px vert == 2px horiz visually.
+     * Align every corner and T-junction cleanly at (cx, cy). */
+    const int cx = drawx + (fontwidth / 2);
+    const int cy = drawy + (fontheight / 2) - 1;
+    const int vw = 1;
+    const int hh = 2;
+    switch (line_id) {
+        case LINE_OXOX_C:
+            FillRectDIB(drawx, cy, fontwidth, hh, FG);
+            break;
+        case LINE_XOXO_C:
+            FillRectDIB(cx, drawy, vw, fontheight, FG);
+            break;
+        case LINE_OXXO_C: /* top-left */
+            FillRectDIB(cx, cy, drawx + fontwidth - cx, hh, FG);
+            FillRectDIB(cx, cy, vw, drawy + fontheight - cy, FG);
+            break;
+        case LINE_OOXX_C: /* top-right */
+            FillRectDIB(drawx, cy, (cx + vw) - drawx, hh, FG);
+            FillRectDIB(cx, cy, vw, drawy + fontheight - cy, FG);
+            break;
+        case LINE_XOOX_C: /* bottom-right */
+            FillRectDIB(drawx, cy, (cx + vw) - drawx, hh, FG);
+            FillRectDIB(cx, drawy, vw, (cy + hh) - drawy, FG);
+            break;
+        case LINE_XXOO_C: /* bottom-left */
+            FillRectDIB(cx, cy, drawx + fontwidth - cx, hh, FG);
+            FillRectDIB(cx, drawy, vw, (cy + hh) - drawy, FG);
+            break;
+        case LINE_XXOX_C: /* bottom T (left, right, up) */
+            FillRectDIB(drawx, cy, fontwidth, hh, FG);
+            FillRectDIB(cx, drawy, vw, (cy + hh) - drawy, FG);
+            break;
+        case LINE_XXXO_C: /* left T (up, right, down) */
+            FillRectDIB(cx, drawy, vw, fontheight, FG);
+            FillRectDIB(cx, cy, drawx + fontwidth - cx, hh, FG);
+            break;
+        case LINE_OXXX_C: /* top T (left, right, down) */
+            FillRectDIB(drawx, cy, fontwidth, hh, FG);
+            FillRectDIB(cx, cy, vw, drawy + fontheight - cy, FG);
+            break;
+        case LINE_XXXX_C: /* cross */
+            FillRectDIB(drawx, cy, fontwidth, hh, FG);
+            FillRectDIB(cx, drawy, vw, fontheight, FG);
+            break;
+        case LINE_XOXX_C: /* right T (left, down, up) */
+            FillRectDIB(cx, drawy, vw, fontheight, FG);
+            FillRectDIB(drawx, cy, (cx + vw) - drawx, hh, FG);
+            break;
+        default:
+            break;
+    }
+    return;
+#endif
+    switch (line_id) {
+        case LINE_OXOX_C://box bottom/top side (horizontal line)
+            HorzLineDIB(drawx, drawy + (fontheight / 2), drawx + fontwidth, 1, FG);
+            break;
+        case LINE_XOXO_C://box left/right side (vertical line)
+            VertLineDIB(drawx + (fontwidth / 2), drawy, drawy + fontheight, 2, FG);
+            break;
+        case LINE_OXXO_C://box top left
+            HorzLineDIB(drawx + (fontwidth / 2), drawy + (fontheight / 2), drawx + fontwidth, 1, FG);
+            VertLineDIB(drawx + (fontwidth / 2), drawy + (fontheight / 2), drawy + fontheight, 2, FG);
+            break;
+        case LINE_OOXX_C://box top right
+            HorzLineDIB(drawx, drawy + (fontheight / 2), drawx + (fontwidth / 2), 1, FG);
+            VertLineDIB(drawx + (fontwidth / 2), drawy + (fontheight / 2), drawy + fontheight, 2, FG);
+            break;
+        case LINE_XOOX_C://box bottom right
+            HorzLineDIB(drawx, drawy + (fontheight / 2), drawx + (fontwidth / 2), 1, FG);
+            VertLineDIB(drawx + (fontwidth / 2), drawy, drawy + (fontheight / 2) + 1, 2, FG);
+            break;
+        case LINE_XXOO_C://box bottom left
+            HorzLineDIB(drawx + (fontwidth / 2), drawy + (fontheight / 2), drawx + fontwidth, 1, FG);
+            VertLineDIB(drawx + (fontwidth / 2), drawy, drawy + (fontheight / 2) + 1, 2, FG);
+            break;
+        case LINE_XXOX_C://box bottom north T (left, right, up)
+            HorzLineDIB(drawx, drawy + (fontheight / 2), drawx + fontwidth, 1, FG);
+            VertLineDIB(drawx + (fontwidth / 2), drawy, drawy + (fontheight / 2), 2, FG);
+            break;
+        case LINE_XXXO_C://box bottom east T (up, right, down)
+            VertLineDIB(drawx + (fontwidth / 2), drawy, drawy + fontheight, 2, FG);
+            HorzLineDIB(drawx + (fontwidth / 2), drawy + (fontheight / 2), drawx + fontwidth, 1, FG);
+            break;
+        case LINE_OXXX_C://box bottom south T (left, right, down)
+            HorzLineDIB(drawx, drawy + (fontheight / 2), drawx + fontwidth, 1, FG);
+            VertLineDIB(drawx + (fontwidth / 2), drawy + (fontheight / 2), drawy + fontheight, 2, FG);
+            break;
+        case LINE_XXXX_C://box X (left down up right)
+            HorzLineDIB(drawx, drawy + (fontheight / 2), drawx + fontwidth, 1, FG);
+            VertLineDIB(drawx + (fontwidth / 2), drawy, drawy + fontheight, 2, FG);
+            break;
+        case LINE_XOXX_C://box bottom east T (left, down, up)
+            VertLineDIB(drawx + (fontwidth / 2), drawy, drawy + fontheight, 2, FG);
+            HorzLineDIB(drawx, drawy + (fontheight / 2), drawx + (fontwidth / 2), 1, FG);
+            break;
+        default:
+            break;
+    }
+}
+
+void invalidate_framebuffer(int x, int y, int width, int height)
+{
+    for (int j = 0, fby = y; j < height; j++, fby++) {
+        if (fby < 0 || fby >= (int)framebuffer.size()) continue;
+        int start_x = x < 0 ? 0 : x;
+        int end_x = x + width;
+        if (end_x > (int)framebuffer[fby].chars.size()) {
+            end_x = (int)framebuffer[fby].chars.size();
+        }
+        if (end_x > start_x) {
+            std::fill_n(framebuffer[fby].chars.begin() + start_x, end_x - start_x, cursecell(""));
+        }
+    }
+}
+
+void reinitialize_framebuffer()
+{
+    //Re-initialize the framebuffer with new values.
+    const int new_height = std::max(TERMY, std::max(OVERMAP_WINDOW_HEIGHT, TERRAIN_WINDOW_HEIGHT));
+    const int new_width = std::max(TERMX, std::max(OVERMAP_WINDOW_WIDTH, TERRAIN_WINDOW_WIDTH));
+    framebuffer.resize( new_height );
+    for( int i = 0; i < new_height; i++ ) {
+        framebuffer[i].chars.assign( new_width, cursecell("") );
+    }
+}
+
+extern WINDOW *w_hit_animation;
+void curses_drawwindow(WINDOW *win)
+{
+    bool update = false;
+#ifdef SDLTILES
+    if (g && win == g->w_terrain && use_tiles && tilecontext != NULL) {
+        // game::w_terrain can be drawn by the tilecontext.
+        // skip the normal drawing code for it.
+        tilecontext->draw(
+            win->x * fontwidth,
+            win->y * fontheight,
+            g->ter_view_x,
+            g->ter_view_y,
+            TERRAIN_WINDOW_TERM_WIDTH * font->fontwidth,
+            TERRAIN_WINDOW_TERM_HEIGHT * font->fontheight);
+
+        invalidate_framebuffer(win->x, win->y, TERRAIN_WINDOW_TERM_WIDTH, TERRAIN_WINDOW_TERM_HEIGHT);
+
+        update = true;
+    } else if (g && win == g->w_terrain && map_font != NULL) {
+        // Only fill pixel remainder gaps when map_font cell dimensions differ from
+        // the standard font (otherwise these rects wipe out the bottom row & right column!).
+        const int map_px_w = win->width * map_font->fontwidth;
+        const int map_px_h = win->height * map_font->fontheight;
+        const int term_px_w = TERRAIN_WINDOW_TERM_WIDTH * fontwidth;
+        const int term_px_h = TERRAIN_WINDOW_TERM_HEIGHT * fontheight;
+        if (term_px_h > map_px_h) {
+            FillRectDIB(win->x * fontwidth, win->y * fontheight + map_px_h,
+                        term_px_w, term_px_h - map_px_h, COLOR_BLACK);
+        }
+        if (term_px_w > map_px_w) {
+            FillRectDIB(win->x * fontwidth + map_px_w, win->y * fontheight,
+                        term_px_w - map_px_w, term_px_h, COLOR_BLACK);
+        }
+        // Special font for the terrain window
+        update = map_font->draw_window(win);
+    } else if (g && win == g->w_overmap && overmap_font != NULL) {
+        // Special font for the terrain window
+        update = overmap_font->draw_window(win);
+    } else if (win == w_hit_animation && map_font != NULL) {
+        // The animation window overlays the terrain window,
+        // it uses the same font, but it's only 1 square in size.
+        // The offset must not use the global font, but the map font
+        int offsetx = win->x * map_font->fontwidth;
+        int offsety = win->y * map_font->fontheight;
+        update = map_font->draw_window(win, offsetx, offsety);
+    } else if (g && win == g->w_blackspace) {
+        // fill-in black space window skips draw code
+        // so as not to confuse framebuffer any more than necessary
+        int offsetx = win->x * font->fontwidth;
+        int offsety = win->y * font->fontheight;
+        int wwidth = win->width * font->fontwidth;
+        int wheight = win->height * font->fontheight;
+        FillRectDIB(offsetx, offsety, wwidth, wheight, COLOR_BLACK);
+        update = true;
+    } else {
+        // Either not using tiles (tilecontext) or not the w_terrain window.
+        update = font->draw_window(win);
+    }
+#else
+    // Not using sdl tiles anyway
+    update = font->draw_window(win);
+#endif
+    if(update) {
+        needupdate = true;
+    }
+}
+
+bool Font::draw_window(WINDOW *win)
+{
+    // Use global font sizes here to make this independent of the
+    // font used for this window.
+    return draw_window(win, win->x * ::fontwidth, win->y * ::fontheight);
+}
+
+bool Font::draw_window( WINDOW *win, int offsetx, int offsety )
+{
+    //Keeping track of the last drawn window
+    if( winBuffer == NULL ) {
+            winBuffer = win;
+    }
+    if( !fontScaleBuffer ) {
+            fontScaleBuffer = (use_tiles && tilecontext != NULL) ? tilecontext->get_tile_width() : 0;
+    }
+    const int fontScale = (use_tiles && tilecontext != NULL) ? tilecontext->get_tile_width() : 0;
+    bool update = false;
+    for( int j = 0; j < win->height; j++ ) {
+        if( !win->line[j].touched ) {
+            continue;
+        }
+        update = true;
+        win->line[j].touched = false;
+        for( int i = 0; i < win->width; i++ ) {
+            const cursecell &cell = win->line[j].chars[i];
+
+            const int drawx = offsetx + i * fontwidth;
+            const int drawy = offsety + j * fontheight;
+            if( drawx + fontwidth > WindowWidth || drawy + fontheight > WindowHeight ) {
+                // Outside of the display area, would not render anyway
+                continue;
+            }
+
+            // Avoid redrawing an unchanged tile by checking the framebuffer cache
+            // TODO: handle caching when drawing normal windows over graphical tiles
+            const int fbx = win->x + i;
+            const int fby = win->y + j;
+            const bool valid_fb = (fby >= 0 && fby < (int)framebuffer.size() &&
+                                   fbx >= 0 && fbx < (int)framebuffer[fby].chars.size());
+            cursecell oldcell;
+            if (valid_fb) {
+                oldcell = framebuffer[fby].chars[fbx];
+            }
+            //This creates a problem when map_font is different from the regular font
+            //Specifically when showing the overmap
+            //And in some instances of screen change, i.e. inventory.
+            bool oldWinCompatible = false;
+            /*
+            Let's try to keep track of different windows.
+            A number of windows are coexisting on the screen, so don't have to interfere.
+
+            g->w_terrain, g->w_minimap, g->w_HP, g->w_status, g->w_status2, g->w_messages,
+             g->w_location, and g->w_minimap, can be buffered if either of them was
+             the previous window.
+
+            g->w_overmap and g->w_omlegend are likewise.
+
+            Everything else works on strict equality because there aren't yet IDs for some of them.
+            */
+            if ( win == g->w_terrain || win == g->w_minimap || win == g->w_HP || win == g->w_status ||
+                 win == g->w_status2 || win == g->w_messages || win == g->w_location ) {
+                if ( winBuffer == g->w_terrain || winBuffer == g->w_minimap ||
+                     winBuffer == g->w_HP || winBuffer == g->w_status || winBuffer == g->w_status2 ||
+                     winBuffer == g->w_messages || winBuffer == g->w_location ) {
+                    oldWinCompatible = true;
+                }
+            }else if ( win == g->w_overmap || win == g->w_omlegend ){
+                if ( winBuffer == g->w_overmap || winBuffer == g->w_omlegend ) {
+                    oldWinCompatible = true;
+                }
+            }else {
+                if( win == winBuffer ) {
+                    oldWinCompatible = true;
+                }
+            }
+
+            if (valid_fb && cell == oldcell && oldWinCompatible && fontScale == fontScaleBuffer) {
+                continue;
+            }
+            if (valid_fb) {
+                framebuffer[fby].chars[fbx] = cell;
+            }
+
+            if( cell.ch.empty() ) {
+                continue; // second cell of a multi-cell character
+            }
+            const char *utf8str = cell.ch.c_str();
+            int len = cell.ch.length();
+            const int codepoint = UTF8_getch( &utf8str, &len );
+            const int FG = cell.FG;
+            const int BG = cell.BG;
+            if( codepoint != UNKNOWN_UNICODE ) {
+                const int cw = utf8_width( cell.ch.c_str() );
+                if( cw < 1 ) {
+                    // utf8_width() may return a negative width
+                    continue;
+                }
+                FillRectDIB( drawx, drawy, fontwidth * cw, fontheight, BG );
+                if( codepoint != ' ' ) {
+                    OutputChar( cell.ch, drawx, drawy, FG );
+                }
+            } else {
+                FillRectDIB( drawx, drawy, fontwidth, fontheight, BG );
+                draw_ascii_lines( static_cast<unsigned char>( cell.ch[0] ), drawx, drawy, FG );
+            }
+
+        }
+    }
+    win->draw = false; //We drew the window, mark it as so
+    //Keeping track of last drawn window and tilemode zoom level
+    winBuffer = win;
+    fontScaleBuffer = (use_tiles && tilecontext != NULL) ? tilecontext->get_tile_width() : 0;
+
+    return update;
+}
+
+static long alt_buffer = 0;
+static bool alt_down = false;
+
+static void begin_alt_code()
+{
+    alt_buffer = 0;
+    alt_down = true;
+}
+
+static bool add_alt_code( char c )
+{
+    if( alt_down && c >= '0' && c <= '9' ) {
+        alt_buffer = alt_buffer * 10 + ( c - '0' );
+        return true;
+    }
+    return false;
+}
+
+static long end_alt_code()
+{
+    alt_down = false;
+    return alt_buffer;
+}
+
+int HandleDPad()
+{
+    // Check if we have a gamepad d-pad event.
+    if(SDL_JoystickGetHat(joystick, 0) != SDL_HAT_CENTERED) {
+        // When someone tries to press a diagonal, they likely will
+        // press a single direction first. Wait a few milliseconds to
+        // give them time to press both of the buttons for the diagonal.
+        int button = SDL_JoystickGetHat(joystick, 0);
+        int lc = ERR;
+        if(button == SDL_HAT_LEFT) {
+            lc = JOY_LEFT;
+        } else if(button == SDL_HAT_DOWN) {
+            lc = JOY_DOWN;
+        } else if(button == SDL_HAT_RIGHT) {
+            lc = JOY_RIGHT;
+        } else if(button == SDL_HAT_UP) {
+            lc = JOY_UP;
+        } else if(button == SDL_HAT_LEFTUP) {
+            lc = JOY_LEFTUP;
+        } else if(button == SDL_HAT_LEFTDOWN) {
+            lc = JOY_LEFTDOWN;
+        } else if(button == SDL_HAT_RIGHTUP) {
+            lc = JOY_RIGHTUP;
+        } else if(button == SDL_HAT_RIGHTDOWN) {
+            lc = JOY_RIGHTDOWN;
+        }
+
+        if( delaydpad == std::numeric_limits<Uint32>::max() ) {
+            delaydpad = SDL_GetTicks() + dpad_delay;
+            queued_dpad = lc;
+        }
+
+        // Okay it seems we're ready to process.
+        if( SDL_GetTicks() > delaydpad ) {
+
+            if(lc != ERR) {
+                if(dpad_continuous && (lc & lastdpad) == 0) {
+                    // Continuous movement should only work in the same or similar directions.
+                    dpad_continuous = false;
+                    lastdpad = lc;
+                    return 0;
+                }
+
+                last_input = input_event(lc, CATA_INPUT_GAMEPAD);
+                lastdpad = lc;
+                queued_dpad = ERR;
+
+                if(dpad_continuous == false) {
+                    delaydpad = SDL_GetTicks() + 200;
+                    dpad_continuous = true;
+                } else {
+                    delaydpad = SDL_GetTicks() + 60;
+                }
+                return 1;
+            }
+        }
+    } else {
+        dpad_continuous = false;
+        delaydpad = std::numeric_limits<Uint32>::max();
+
+        // If we didn't hold it down for a while, just
+        // fire the last registered press.
+        if(queued_dpad != ERR) {
+            last_input = input_event(queued_dpad, CATA_INPUT_GAMEPAD);
+            queued_dpad = ERR;
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+/**
+ * Translate SDL key codes to key identifiers used by ncurses, this
+ * allows the input_manager to only consider those.
+ * @return 0 if the input can not be translated (unknown key?),
+ * -1 when a ALT+number sequence has been started,
+ * or somthing that a call to ncurses getch would return.
+ */
+long sdl_keysym_to_curses(SDL_Keysym keysym)
+{
+    switch (keysym.sym) {
+        // This is special: allow entering a unicode character with ALT+number
+#ifndef RETROFW
+        case SDLK_RALT:
+        case SDLK_LALT:
+            begin_alt_code();
+            return -1;
+#else
+        case SDLK_LALT: /* B button -> Cancel / Escape */
+        case SDLK_RALT:
+            return KEY_ESCAPE;
+        case SDLK_LCTRL: /* A button -> Confirm / Enter / Action */
+            return '\n';
+        case SDLK_LSHIFT: /* Y button -> Inventory */
+            return 'i';
+        case SDLK_SPACE: /* X button -> Space */
+            return ' ';
+        case SDLK_RETURN: /* Start button -> Pause / Start Menu in-game */
+            return KEY_F(12);
+#endif
+        // The following are simple translations:
+        case SDLK_KP_ENTER:
+#ifndef RETROFW
+        case SDLK_RETURN:
+#endif
+            return '\n';
+        case SDLK_BACKSPACE:
+            return KEY_BACKSPACE;
+        case SDLK_DELETE:
+            return KEY_DC;
+        case SDLK_ESCAPE:
+            return KEY_ESCAPE;
+        case SDLK_TAB:
+            if (keysym.mod & KMOD_SHIFT) {
+                return KEY_BTAB;
+            }
+            return '\t';
+        case SDLK_LEFT:
+            return KEY_LEFT;
+        case SDLK_RIGHT:
+            return KEY_RIGHT;
+        case SDLK_UP:
+            return KEY_UP;
+        case SDLK_DOWN:
+            return KEY_DOWN;
+        case SDLK_PAGEUP:
+            return KEY_PPAGE;
+        case SDLK_PAGEDOWN:
+            return KEY_NPAGE;
+        case SDLK_HOME:
+            return KEY_HOME;
+        case SDLK_END:
+            return KEY_END;
+        case SDLK_F1: return KEY_F(1);
+        case SDLK_F2: return KEY_F(2);
+        case SDLK_F3: return KEY_F(3);
+        case SDLK_F4: return KEY_F(4);
+        case SDLK_F5: return KEY_F(5);
+        case SDLK_F6: return KEY_F(6);
+        case SDLK_F7: return KEY_F(7);
+        case SDLK_F8: return KEY_F(8);
+        case SDLK_F9: return KEY_F(9);
+        case SDLK_F10: return KEY_F(10);
+        case SDLK_F11: return KEY_F(11);
+        case SDLK_F12: return KEY_F(12);
+        case SDLK_F13: return KEY_F(13);
+        case SDLK_F14: return KEY_F(14);
+        case SDLK_F15: return KEY_F(15);
+        // Every other key is ignored as there is no curses constant for it.
+        // TODO: add more if you find more.
+        default:
+#ifdef RETROFW
+            if (keysym.sym >= 32 && keysym.sym < 127) {
+                return static_cast<long>(keysym.sym);
+            }
+#endif
+            return 0;
+    }
+}
+
+#ifdef RETROFW
+static void rf_osk_activate(const rfw_key_t *k)
+{
+    if (!k) return;
+    int ch = rf_osk_shift ? k->shift_ch : k->normal_ch;
+    if (ch == -4) {
+        rf_osk_shift = !rf_osk_shift;
+        needupdate = true;
+        return;
+    }
+    if (ch == -5) {
+        rf_ui = RF_UI_NONE;
+        needupdate = true;
+        return;
+    }
+    if (ch == -1) {
+        last_input = input_event(KEY_BACKSPACE, CATA_INPUT_KEYBOARD);
+    } else if (ch == -2) {
+        last_input = input_event('\n', CATA_INPUT_KEYBOARD);
+    } else if (ch == -3) {
+        last_input = input_event(' ', CATA_INPUT_KEYBOARD);
+        last_input.text = " ";
+    } else if (ch > 0) {
+        last_input = input_event(ch, CATA_INPUT_KEYBOARD);
+        last_input.text = std::string(1, static_cast<char>(ch));
+    }
+    rf_ui = RF_UI_NONE;
+    needupdate = true;
+}
+#endif
+
+//Check for any window messages (keypress, paint, mousemove, etc)
+void CheckMessages()
+{
+    SDL_Event ev;
+    bool quit = false;
+
+#ifdef RETROFW
+    static Uint32 last_toggle_time = 0;
+    Uint32 now = SDL_GetTicks();
+    bool debounced = (now - last_toggle_time >= 200);
+
+    /* ---- Overlay: OSK ---- */
+    if (rf_ui == RF_UI_OSK) {
+        while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_QUIT) {
+                quit = true;
+                break;
+            }
+            if (ev.type == SDL_KEYDOWN) {
+                SDL_Keycode sym = ev.key.keysym.sym;
+                if (sym == SDLK_UP) {
+                    if (rf_osk_r > 0) rf_osk_r--;
+                    needupdate = true;
+                } else if (sym == SDLK_DOWN) {
+                    if (rf_osk_r < 3) rf_osk_r++;
+                    needupdate = true;
+                } else if (sym == SDLK_LEFT) {
+                    if (rf_osk_c > 0) rf_osk_c--;
+                    needupdate = true;
+                } else if (sym == SDLK_RIGHT) {
+                    if (rf_osk_c < 10) rf_osk_c++;
+                    needupdate = true;
+                } else if (sym == SDLK_LCTRL || sym == SDLK_RETURN) { /* A / Start: Type key */
+                    rf_osk_activate(&rfw_osk_keys[rf_osk_r][rf_osk_c]);
+                    if (last_input.type != CATA_INPUT_ERROR) {
+                        try_update();
+                        return;
+                    }
+                } else if (sym == SDLK_LALT) { /* B: Backspace */
+                    last_input = input_event(KEY_BACKSPACE, CATA_INPUT_KEYBOARD);
+                    rf_ui = RF_UI_NONE;
+                    needupdate = true;
+                    try_update();
+                    return;
+                } else if (sym == SDLK_SPACE) { /* X: Enter */
+                    last_input = input_event('\n', CATA_INPUT_KEYBOARD);
+                    rf_ui = RF_UI_NONE;
+                    needupdate = true;
+                    try_update();
+                    return;
+                } else if (sym == SDLK_LSHIFT) { /* Y: Space */
+                    last_input = input_event(' ', CATA_INPUT_KEYBOARD);
+                    last_input.text = " ";
+                    rf_ui = RF_UI_NONE;
+                    needupdate = true;
+                    try_update();
+                    return;
+                } else if ((sym == SDLK_TAB || sym == SDLK_ESCAPE) && !ev.key.repeat) { /* L / Select: Close OSK */
+                    if (debounced) {
+                        last_toggle_time = now;
+                        rf_ui = RF_UI_NONE;
+                        needupdate = true;
+                        try_update();
+                        return;
+                    }
+                }
+            }
+        }
+        if (needupdate) {
+            try_update();
+        }
+        if (quit) {
+            endwin();
+            exit(0);
+        }
+        return;
+    }
+
+    /* ---- Overlay: ACTION MENU ---- */
+    if (rf_ui == RF_UI_ACTION) {
+        while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_QUIT) {
+                quit = true;
+                break;
+            }
+            if (ev.type == SDL_KEYDOWN) {
+                SDL_Keycode sym = ev.key.keysym.sym;
+                const rfw_cmd_page_t &cur_page = rfw_cmd_pages[rf_cmd_page];
+                if (sym == SDLK_UP) {
+                    if (rf_cmd_sel > 0) rf_cmd_sel--;
+                    needupdate = true;
+                } else if (sym == SDLK_DOWN) {
+                    if (rf_cmd_sel < cur_page.count - 1) rf_cmd_sel++;
+                    needupdate = true;
+                } else if (sym == SDLK_LEFT) {
+                    if (rf_cmd_page > 0) rf_cmd_page--;
+                    else rf_cmd_page = rfw_cmd_num_pages - 1;
+                    rf_cmd_sel = 0;
+                    needupdate = true;
+                } else if (sym == SDLK_RIGHT) {
+                    if (rf_cmd_page < rfw_cmd_num_pages - 1) rf_cmd_page++;
+                    else rf_cmd_page = 0;
+                    rf_cmd_sel = 0;
+                    needupdate = true;
+                } else if (sym == SDLK_LCTRL || sym == SDLK_RETURN) { /* A / Start: Execute */
+                    int key = cur_page.cmds[rf_cmd_sel].key;
+                    if (key == -10) {
+                        rf_ui = RF_UI_HELP;
+                        needupdate = true;
+                    } else if (key == -11) {
+                        if (tilecontext != NULL) {
+                            use_tiles = !use_tiles;
+                            OPTIONS["USE_TILES"].setValue(use_tiles ? "true" : "false");
+                            if (g) {
+                                ClearScreen();
+                                g->init_ui();
+                                g->refresh_all();
+                            }
+                        }
+                        rf_ui = RF_UI_NONE;
+                        needupdate = true;
+                        try_update();
+                        return;
+                    } else if (key > 0) {
+                        last_input = input_event(key, CATA_INPUT_KEYBOARD);
+                        if (key >= 32 && key < 127) {
+                            last_input.text = std::string(1, static_cast<char>(key));
+                        }
+                        rf_ui = RF_UI_NONE;
+                        needupdate = true;
+                        try_update();
+                        return;
+                    }
+                } else if ((sym == SDLK_LALT || sym == SDLK_BACKSPACE || sym == SDLK_ESCAPE) && !ev.key.repeat) { /* B / R / Select: Close */
+                    if (debounced) {
+                        last_toggle_time = now;
+                        rf_ui = RF_UI_NONE;
+                        needupdate = true;
+                        try_update();
+                        return;
+                    }
+                }
+            }
+        }
+        if (needupdate) {
+            try_update();
+        }
+        if (quit) {
+            endwin();
+            exit(0);
+        }
+        return;
+    }
+
+    /* ---- Overlay: CONTROLS HELP ---- */
+    if (rf_ui == RF_UI_HELP) {
+        while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_QUIT) {
+                quit = true;
+                break;
+            }
+            if (ev.type == SDL_KEYDOWN) {
+                rf_ui = RF_UI_NONE;
+                needupdate = true;
+                try_update();
+                return;
+            }
+        }
+        if (needupdate) {
+            try_update();
+        }
+        if (quit) {
+            endwin();
+            exit(0);
+        }
+        return;
+    }
+#endif
+
+    if(HandleDPad()) {
+        return;
+    }
+
+    last_input = input_event();
+    while(SDL_PollEvent(&ev)) {
+        switch(ev.type) {
+            case SDL_WINDOWEVENT:
+                switch(ev.window.event) {
+                case SDL_WINDOWEVENT_SHOWN:
+                case SDL_WINDOWEVENT_EXPOSED:
+                case SDL_WINDOWEVENT_RESTORED:
+                    needupdate = true;
+                    break;
+                default:
+                    break;
+                }
+            break;
+            case SDL_KEYDOWN:
+            {
+#ifdef RETROFW
+                if (ev.key.keysym.sym == SDLK_TAB && !ev.key.repeat) { /* L shoulder: Toggle OSK */
+                    if (debounced) {
+                        last_toggle_time = now;
+                        rf_ui = RF_UI_OSK;
+                        needupdate = true;
+                        try_update();
+                        return;
+                    }
+                }
+                if (ev.key.keysym.sym == SDLK_BACKSPACE && !ev.key.repeat) { /* R shoulder: Toggle Action Menu */
+                    if (debounced) {
+                        last_toggle_time = now;
+                        rf_ui = RF_UI_ACTION;
+                        rf_cmd_sel = 0;
+                        needupdate = true;
+                        try_update();
+                        return;
+                    }
+                }
+#endif
+                //hide mouse cursor on keyboard input
+                if(OPTIONS["HIDE_CURSOR"] != "show" && SDL_ShowCursor(-1)) {
+                    SDL_ShowCursor(SDL_DISABLE);
+                }
+                const Uint8 *keystate = SDL_GetKeyboardState(NULL);
+                // manually handle Alt+F4 for older SDL lib, no big deal
+                if( ev.key.keysym.sym == SDLK_F4
+                && (keystate[SDL_SCANCODE_RALT] || keystate[SDL_SCANCODE_LALT]) ) {
+                    quit = true;
+                    break;
+                }
+                const long lc = sdl_keysym_to_curses(ev.key.keysym);
+                if( lc <= 0 ) {
+                    // a key we don't know in curses and won't handle.
+                    break;
+                } else if( add_alt_code( lc ) ) {
+                    // key was handled
+                } else {
+                    last_input = input_event(lc, CATA_INPUT_KEYBOARD);
+#ifdef RETROFW
+                    if (lc >= 32 && lc < 127) {
+                        last_input.text = std::string(1, static_cast<char>(lc));
+                    }
+#endif
+                }
+            }
+            break;
+            case SDL_KEYUP:
+            {
+#ifndef RETROFW
+                if( ev.key.keysym.sym == SDLK_LALT || ev.key.keysym.sym == SDLK_RALT ) {
+                    int code = end_alt_code();
+                    if( code ) {
+                        last_input = input_event(code, CATA_INPUT_KEYBOARD);
+                        last_input.text = utf32_to_utf8(code);
+                    }
+                }
+#endif
+            }
+            break;
+#ifndef RETROFW
+            case SDL_TEXTINPUT:
+                if( !add_alt_code( *ev.text.text ) ) {
+                    const char *c = ev.text.text;
+                    int len = strlen(ev.text.text);
+                    const unsigned lc = UTF8_getch( &c, &len );
+                    last_input = input_event( lc, CATA_INPUT_KEYBOARD );
+                    last_input.text = ev.text.text;
+                }
+            break;
+#endif
+            case SDL_JOYBUTTONDOWN:
+                last_input = input_event(ev.jbutton.button, CATA_INPUT_KEYBOARD);
+            break;
+            case SDL_JOYAXISMOTION: // on gamepads, the axes are the analog sticks
+                // TODO: somehow get the "digipad" values from the axes
+            break;
+            case SDL_MOUSEMOTION:
+                if (OPTIONS["HIDE_CURSOR"] == "show" || OPTIONS["HIDE_CURSOR"] == "hidekb") {
+                    if (!SDL_ShowCursor(-1)) {
+                        SDL_ShowCursor(SDL_ENABLE);
+                    }
+
+                    // Only monitor motion when cursor is visible
+                    last_input = input_event(MOUSE_MOVE, CATA_INPUT_MOUSE);
+                }
+                break;
+
+            case SDL_MOUSEBUTTONUP:
+                switch (ev.button.button) {
+                    case SDL_BUTTON_LEFT:
+                        last_input = input_event(MOUSE_BUTTON_LEFT, CATA_INPUT_MOUSE);
+                        break;
+                    case SDL_BUTTON_RIGHT:
+                        last_input = input_event(MOUSE_BUTTON_RIGHT, CATA_INPUT_MOUSE);
+                        break;
+                    }
+                break;
+
+#ifndef RETROFW
+            case SDL_MOUSEWHEEL:
+                if(ev.wheel.y > 0) {
+                    last_input = input_event(SCROLLWHEEL_UP, CATA_INPUT_MOUSE);
+                } else if(ev.wheel.y < 0) {
+                    last_input = input_event(SCROLLWHEEL_DOWN, CATA_INPUT_MOUSE);
+                }
+                break;
+#endif
+
+            case SDL_QUIT:
+                quit = true;
+                break;
+        }
+    }
+#ifdef SDLTILES
+    if (needupdate) {
+        try_update();
+    }
+#endif
+    if(quit) {
+        endwin();
+        exit(0);
+    }
+}
+
+// Check if text ends with suffix
+static bool ends_with(const std::string &text, const std::string &suffix) {
+    return text.length() >= suffix.length() &&
+        strcasecmp(text.c_str() + text.length() - suffix.length(), suffix.c_str()) == 0;
+}
+
+//***********************************
+//Psuedo-Curses Functions           *
+//***********************************
+
+static void font_folder_list(std::ofstream& fout, std::string path)
+{
+    DIR *dir;
+    struct dirent *ent;
+    if ((dir = opendir (path.c_str())) != NULL) {
+        bool found = false;
+        while (!found && (ent = readdir (dir)) != NULL) {
+            if( 0 == strcmp( ent->d_name, "." ) ||
+                0 == strcmp( ent->d_name, ".." ) ) {
+                continue;
+            }
+            char path_last = *path.rbegin();
+            std::string f;
+            if (is_filesep(path_last)) {
+                f = path + ent->d_name;
+            } else {
+                f = path + FILE_SEP + ent->d_name;
+            }
+
+            struct stat stat_buffer;
+            if( stat( f.c_str(), &stat_buffer ) == -1 ) {
+                continue;
+            }
+            if( S_ISDIR(stat_buffer.st_mode) ) {
+                font_folder_list( fout, f );
+                continue;
+            }
+
+#ifdef RETROFW
+            /* Windows .fon files crash some SDL_ttf builds. TTF only. */
+            if (ends_with(f, ".fon") || ends_with(f, ".fnt") || ends_with(f, ".FON")) {
+                continue;
+            }
+#endif
+            TTF_Font* fnt = TTF_OpenFont(f.c_str(), 12);
+            if (fnt == NULL) {
+                continue;
+            }
+            long nfaces = 0;
+            nfaces = TTF_FontFaces(fnt);
+            TTF_CloseFont(fnt);
+            fnt = NULL;
+
+            for(long i = 0; i < nfaces; i++) {
+                fnt = TTF_OpenFontIndex(f.c_str(), 12, i);
+                if (fnt == NULL) {
+                    continue;
+                }
+
+                // Add font family
+                char *fami = TTF_FontFaceFamilyName(fnt);
+                if (fami != NULL) {
+                    fout << fami;
+                } else {
+                    TTF_CloseFont(fnt);
+                    continue;
+                }
+
+                // Add font style
+                char *style = TTF_FontFaceStyleName(fnt);
+                bool isbitmap = ends_with(f, ".fon");
+                if (style != NULL && !isbitmap && strcasecmp(style, "Regular") != 0) {
+                    fout << " " << style;
+                }
+                if (isbitmap) {
+                    std::set<std::string>::iterator it;
+                    it = bitmap_fonts->find(std::string(fami));
+                    if (it == bitmap_fonts->end()) {
+                        // First appearance of this font family
+                        bitmap_fonts->insert(fami);
+                    } else { // Font in set. Add filename to family string
+                        size_t start = f.find_last_of("/\\");
+                        size_t end = f.find_last_of(".");
+                        if (start != std::string::npos && end != std::string::npos) {
+                            fout << " [" << f.substr(start + 1, end - start - 1) + "]";
+                        } else {
+                            dbg( D_INFO ) << "Skipping wrong font file: \"" << f << "\"";
+                        }
+                    }
+                }
+                fout << std::endl;
+
+                // Add filename and font index
+                fout << f << std::endl;
+                fout << i << std::endl;
+
+                TTF_CloseFont(fnt);
+                fnt = NULL;
+
+                // We use only 1 style in bitmap fonts.
+                if (isbitmap) {
+                    break;
+                }
+            }
+        }
+        closedir (dir);
+    }
+}
+
+static void save_font_list()
+{
+    std::ofstream fout(FILENAMES["fontlist"].c_str(), std::ios_base::trunc);
+    bitmap_fonts = new std::set<std::string>;
+
+    font_folder_list(fout, FILENAMES["fontdir"]);
+
+#if (defined _WIN32 || defined WINDOWS)
+    char buf[256];
+    GetSystemWindowsDirectory(buf, 256);
+    strcat(buf, "\\fonts");
+    font_folder_list(fout, buf);
+#elif (defined _APPLE_ && defined _MACH_)
+
+    /*
+    // Well I don't know how osx actually works ....
+    font_folder_list(fout, "/System/Library/Fonts");
+    font_folder_list(fout, "/Library/Fonts");
+
+    wordexp_t exp;
+    wordexp("~/Library/Fonts", &exp, 0);
+    font_folder_list(fout, exp.we_wordv[0]);
+    wordfree(&exp);*/
+#elif (defined linux || defined __linux)
+#ifndef RETROFW
+    font_folder_list(fout, "/usr/share/fonts");
+    font_folder_list(fout, "/usr/local/share/fonts");
+    wordexp_t exp;
+    wordexp("~/.fonts", &exp, 0);
+    font_folder_list(fout, exp.we_wordv[0]);
+    wordfree(&exp);
+#endif
+#endif
+    //TODO: other systems
+
+    bitmap_fonts->clear();
+    delete bitmap_fonts;
+
+    fout << "end of list" << std::endl;
+}
+
+static std::string find_system_font(std::string name, int& faceIndex)
+{
+#ifdef RETROFW
+    faceIndex = 0;
+    if (!name.empty()) {
+        std::string check = FILENAMES["fontdir"] + name;
+        if (file_exist(check)) return check;
+        check = FILENAMES["fontdir"] + name + ".ttf";
+        if (file_exist(check)) return check;
+    }
+    std::string topaz = FILENAMES["fontdir"] + "topaz8.ttf";
+    if (file_exist(topaz)) return topaz;
+    std::string fixed = FILENAMES["fontdir"] + "fixedsys.ttf";
+    if (file_exist(fixed)) return fixed;
+    std::string vera = FILENAMES["fontdir"] + "VeraMono.ttf";
+    if (file_exist(vera)) return vera;
+    return FILENAMES["fontdir"] + "square.ttf";
+#endif
+    const std::string fontlist_path = FILENAMES["fontlist"];
+    std::ifstream fin(fontlist_path.c_str());
+    if ( !fin.is_open() ) {
+        // Try opening the fontlist at the old location.
+        fin.open(FILENAMES["legacy_fontlist"].c_str());
+        if( !fin.is_open() ) {
+            dbg( D_INFO ) << "Generating fontlist";
+            assure_dir_exist(FILENAMES["config_dir"]);
+            save_font_list();
+            fin.open(fontlist_path.c_str());
+            if( !fin ) {
+                dbg( D_ERROR ) << "Can't open or create fontlist file " << fontlist_path;
+                return "";
+            }
+        } else {
+            // Write out fontlist to the new location.
+            save_font_list();
+        }
+    }
+    if ( fin.is_open() ) {
+        std::string fname;
+        std::string fpath;
+        std::string iline;
+        int index = 0;
+        do {
+            getline(fin, fname);
+            if (fname == "end of list") break;
+            getline(fin, fpath);
+            getline(fin, iline);
+            index = atoi(iline.c_str());
+            if (0 == strcasecmp(fname.c_str(), name.c_str())) {
+                faceIndex = index;
+                return fpath;
+            }
+        } while (!fin.eof());
+    }
+
+    return "";
+}
+
+// bitmap font font size test
+// return face index that has this size or below
+static int test_face_size(std::string f, int size, int faceIndex)
+{
+    TTF_Font* fnt = TTF_OpenFontIndex(f.c_str(), size, faceIndex);
+    if(fnt != NULL) {
+        char* style = TTF_FontFaceStyleName(fnt);
+        if(style != NULL) {
+            int faces = TTF_FontFaces(fnt);
+            bool found = false;
+            for(int i = faces - 1; i >= 0 && !found; i--) {
+                TTF_Font* tf = TTF_OpenFontIndex(f.c_str(), size, i);
+                char* ts = NULL;
+                if(NULL != tf) {
+                   if( NULL != (ts = TTF_FontFaceStyleName(tf))) {
+                       if(0 == strcasecmp(ts, style) && TTF_FontHeight(tf) <= size) {
+                           faceIndex = i;
+                           found = true;
+                       }
+                   }
+                   TTF_CloseFont(tf);
+                   tf = NULL;
+                }
+            }
+        }
+        TTF_CloseFont(fnt);
+        fnt = NULL;
+    }
+
+    return faceIndex;
+}
+
+// Calculates the new width of the window, given the number of columns.
+int projected_window_width(int)
+{
+    return OPTIONS["TERMINAL_X"] * fontwidth;
+}
+
+// Calculates the new height of the window, given the number of rows.
+int projected_window_height(int)
+{
+    return OPTIONS["TERMINAL_Y"] * fontheight;
+}
+
+// forward declaration
+void load_soundset();
+
+//Basic Init, create the font, backbuffer, etc
+WINDOW *curses_init(void)
+{
+#ifdef RETROFW
+    rfw_log("curses_init");
+#endif
+    last_input = input_event();
+    inputdelay = -1;
+
+    std::string typeface, map_typeface, overmap_typeface;
+    int fontsize = 8;
+    int map_fontwidth = 8;
+    int map_fontheight = 16;
+    int map_fontsize = 8;
+    int overmap_fontwidth = 8;
+    int overmap_fontheight = 16;
+    int overmap_fontsize = 8;
+
+    std::ifstream jsonstream(FILENAMES["fontdata"].c_str(), std::ifstream::binary);
+    if (jsonstream.good()) {
+        JsonIn json(jsonstream);
+        JsonObject config = json.get_object();
+        fontblending = config.get_bool("fontblending", fontblending);
+        fontwidth = config.get_int("fontwidth", fontwidth);
+        fontheight = config.get_int("fontheight", fontheight);
+        fontsize = config.get_int("fontsize", fontsize);
+        typeface = config.get_string("typeface", typeface);
+        map_fontwidth = config.get_int("map_fontwidth", fontwidth);
+        map_fontheight = config.get_int("map_fontheight", fontheight);
+        map_fontsize = config.get_int("map_fontsize", fontsize);
+        map_typeface = config.get_string("map_typeface", typeface);
+        overmap_fontwidth = config.get_int("overmap_fontwidth", fontwidth);
+        overmap_fontheight = config.get_int("overmap_fontheight", fontheight);
+        overmap_fontsize = config.get_int("overmap_fontsize", fontsize);
+        overmap_typeface = config.get_string("overmap_typeface", typeface);
+        jsonstream.close();
+    } else { // User fontdata is missed. Try to load legacy fontdata.
+        std::ifstream InStream(FILENAMES["legacy_fontdata"].c_str(), std::ifstream::binary);
+        if(InStream.good()) {
+            JsonIn jIn(InStream);
+            JsonObject config = jIn.get_object();
+            fontblending = config.get_bool("fontblending", fontblending);
+            fontwidth = config.get_int("fontwidth", fontwidth);
+            fontheight = config.get_int("fontheight", fontheight);
+            fontsize = config.get_int("fontsize", fontsize);
+            typeface = config.get_string("typeface", typeface);
+            map_fontwidth = config.get_int("map_fontwidth", fontwidth);
+            map_fontheight = config.get_int("map_fontheight", fontheight);
+            map_fontsize = config.get_int("map_fontsize", fontsize);
+            map_typeface = config.get_string("map_typeface", typeface);
+            overmap_fontwidth = config.get_int("overmap_fontwidth", fontwidth);
+            overmap_fontheight = config.get_int("overmap_fontheight", fontheight);
+            overmap_fontsize = config.get_int("overmap_fontsize", fontsize);
+            overmap_typeface = config.get_string("overmap_typeface", typeface);
+            InStream.close();
+            // Save legacy as user fontdata.
+            assure_dir_exist(FILENAMES["config_dir"]);
+            std::ofstream OutStream(FILENAMES["fontdata"].c_str(), std::ofstream::binary);
+            if(!OutStream.good()) {
+                dbg(D_ERROR) << "Can't save user fontdata file.\n" <<
+                    "Check permissions for: " << FILENAMES["fontdata"];
+                return NULL;
+            }
+            JsonOut jOut(OutStream, true); // pretty-print
+            jOut.start_object();
+            jOut.member("fontblending", fontblending);
+            jOut.member("fontwidth", fontwidth);
+            jOut.member("fontheight", fontheight);
+            jOut.member("fontsize", fontsize);
+            jOut.member("typeface", typeface);
+            jOut.member("map_fontwidth", map_fontwidth);
+            jOut.member("map_fontheight", map_fontheight);
+            jOut.member("map_fontsize", map_fontsize);
+            jOut.member("map_typeface", map_typeface);
+            jOut.member("overmap_fontwidth", overmap_fontwidth);
+            jOut.member("overmap_fontheight", overmap_fontheight);
+            jOut.member("overmap_fontsize", overmap_fontsize);
+            jOut.member("overmap_typeface", overmap_typeface);
+            jOut.end_object();
+            OutStream << "\n";
+            OutStream.close();
+        } else {
+            dbg(D_ERROR) << "Can't load fontdata files.\n" << "Check permissions for:\n" <<
+                FILENAMES["legacy_fontdata"] << "\n" << FILENAMES["fontdata"];
+            return NULL;
+        }
+    }
+
+    if(!InitSDL()) {
+        return NULL;
+    }
+
+    TERMINAL_WIDTH = OPTIONS["TERMINAL_X"];
+    TERMINAL_HEIGHT = OPTIONS["TERMINAL_Y"];
+
+#ifdef RETROFW
+    rfw_log("WinCreate");
+#endif
+    if(!WinCreate()) {
+#ifdef RETROFW
+        rfw_log("WinCreate failed");
+#endif
+        return NULL;
+    }
+#ifdef RETROFW
+    rfw_log("WinCreate ok");
+#endif
+
+    #ifdef SDLTILES
+    dbg( D_INFO ) << "Initializing SDL Tiles context";
+#ifdef RETROFW
+    rfw_log("init tileset");
+#endif
+    tilecontext = new cata_tiles(renderer);
+    try {
+        tilecontext->init(FILENAMES["gfxdir"]);
+        dbg( D_INFO ) << "Tiles initialized successfully.";
+#ifdef RETROFW
+        rfw_log("tileset ok");
+#endif
+    } catch(std::string err) {
+        dbg( D_ERROR ) << "failed to initialize tile: " << err;
+#ifdef RETROFW
+        fprintf(stderr, "RFW: tileset init failed: %s\n", err.c_str());
+        fflush(stderr);
+#endif
+        // use_tiles is the cached value of the USE_TILES option.
+        // most (all?) code refers to this to see if cata_tiles should be used.
+        // Setting it to false disables this from getting used.
+        use_tiles = false;
+    }
+    #endif // SDLTILES
+
+    init_colors();
+
+    // initialize sound set
+    load_soundset();
+
+#ifdef RETROFW
+    rfw_log("loading font");
+#endif
+    // Reset the font pointer
+    font = Font::load_font(typeface, fontsize, fontwidth, fontheight);
+#ifdef RETROFW
+    if (font == NULL) {
+        font = Font::load_font(FILENAMES["fontdir"] + "topaz8.ttf",
+                               fontsize, fontwidth, fontheight);
+    }
+    if (font == NULL) {
+        font = Font::load_font(FILENAMES["fontdir"] + "fixedsys.ttf",
+                               fontsize, fontwidth, fontheight);
+    }
+    if (font == NULL) {
+        font = Font::load_font(FILENAMES["fontdir"] + "VeraMono.ttf",
+                               fontsize, fontwidth, fontheight);
+    }
+    if (font == NULL) {
+        font = Font::load_font(FILENAMES["fontdir"] + "square.ttf",
+                               fontsize, fontwidth, fontheight);
+    }
+#endif
+    if (font == NULL) {
+#ifdef RETROFW
+        rfw_log("font load failed");
+#endif
+        return NULL;
+    }
+#ifdef RETROFW
+    rfw_log("font ok");
+#endif
+    map_font = Font::load_font(map_typeface, map_fontsize, map_fontwidth, map_fontheight);
+    overmap_font = Font::load_font( overmap_typeface, overmap_fontsize,
+                                    overmap_fontwidth, overmap_fontheight );
+#ifdef RETROFW
+    if (map_font == NULL) {
+        map_font = font;
+    }
+    if (overmap_font == NULL) {
+        overmap_font = font;
+    }
+#endif
+    mainwin = newwin(get_terminal_height(), get_terminal_width(),0,0);
+    return mainwin;   //create the 'stdscr' window and return its ref
+}
+
+Font *Font::load_font(const std::string &typeface, int fontsize, int fontwidth, int fontheight)
+{
+    #ifdef SDLTILES
+    if (ends_with(typeface, ".bmp") || ends_with(typeface, ".png")) {
+        // Seems to be an image file, not a font.
+        // Try to load as bitmap font.
+        BitmapFont *bm_font = new BitmapFont(fontwidth, fontheight);
+        try {
+            bm_font->load_font(FILENAMES["fontdir"] + typeface);
+            // It worked, tell the world to use bitmap_font.
+            return bm_font;
+        } catch(std::exception &err) {
+            delete bm_font;
+            dbg( D_ERROR ) << "Failed to load " << typeface << ": " << err.what();
+            // Continue to load as truetype font
+        }
+    }
+    #endif // SDLTILES
+    // Not loaded as bitmap font (or it failed), try to load as truetype
+    CachedTTFFont *ttf_font = new CachedTTFFont(fontwidth, fontheight);
+    try {
+        ttf_font->load_font(typeface, fontsize);
+        // It worked, tell the world to use cached_ttf_font
+        return ttf_font;
+    } catch(std::exception &err) {
+        delete ttf_font;
+        dbg( D_ERROR ) << "Failed to load " << typeface << ": " << err.what();
+    }
+    return NULL;
+}
+
+//Ported from windows and copied comments as well
+//Not terribly sure how this function is suppose to work,
+//but jday helped to figure most of it out
+int curses_getch(WINDOW* win)
+{
+    input_event evt = inp_mngr.get_input_event(win);
+    while(evt.type != CATA_INPUT_KEYBOARD) {
+        evt = inp_mngr.get_input_event(win);
+        if (evt.type == CATA_INPUT_TIMEOUT) {
+            return ERR; // Calling functions expect an ERR on timeout
+        }
+    }
+    return evt.sequence[0];
+}
+
+//Ends the terminal, destroy everything
+int curses_destroy(void)
+{
+    delete font;
+    font = NULL;
+    delete map_font;
+    map_font = NULL;
+    WinDestroy();
+    return 1;
+}
+
+//copied from gdi version and don't bother to rename it
+inline SDL_Color BGR(int b, int g, int r)
+{
+    SDL_Color result;
+    result.b=b;    //Blue
+    result.g=g;    //Green
+    result.r=r;    //Red
+    result.a=255;  //Opaque alpha for SDL2 / SDL2_ttf
+    return result;
+}
+
+void load_colors( JsonObject &jsobj )
+{
+    JsonArray jsarr;
+    for( size_t c = 0; c < main_color_names.size(); c++ ) {
+        const std::string &color = main_color_names[c];
+        auto &bgr = consolecolors[color];
+        jsarr = jsobj.get_array( color );
+        bgr.resize( 3 );
+        // Strange ordering, isn't it? Entries in consolecolors are BGR,
+        // the json contains them as RGB.
+        bgr[0] = jsarr.get_int( 2 );
+        bgr[1] = jsarr.get_int( 1 );
+        bgr[2] = jsarr.get_int( 0 );
+    }
+}
+
+// translate color entry in consolecolors to SDL_Color
+inline SDL_Color ccolor( const std::string &color )
+{
+    const auto it = consolecolors.find( color );
+    if( it == consolecolors.end() ) {
+        dbg( D_ERROR ) << "requested non-existing color " << color << "\n";
+        return SDL_Color { 0, 0, 0, 0 };
+    }
+    return BGR( it->second[0], it->second[1], it->second[2] );
+}
+
+// This function mimics the ncurses interface. It must not throw.
+// Instead it should return ERR or OK, see man curs_color
+int curses_start_color( void )
+{
+    const std::string path = FILENAMES["colors"];
+    colorpairs = new pairs[100];
+    std::ifstream colorfile( path.c_str(), std::ifstream::in | std::ifstream::binary );
+    try {
+        JsonIn jsin( colorfile );
+        // Manually load the colordef object because the json handler isn't loaded yet.
+        jsin.start_array();
+        while( !jsin.end_array() ) {
+            JsonObject jo = jsin.get_object();
+            load_colors( jo );
+            jo.finish();
+        }
+    } catch( std::string e ) {
+        dbg( D_ERROR ) << "Failed to load color definitions from " << path << ": " << e;
+        return ERR;
+    }
+    for( size_t c = 0; c < main_color_names.size(); c++ ) {
+        windowsPalette[c]  = ccolor( main_color_names[c] );
+    }
+    return OK;
+}
+
+void curses_timeout(int t)
+{
+    inputdelay = t;
+}
+
+extern WINDOW *mainwin;
+
+// This is how we're actually going to handle input events, SDL getch
+// is simply a wrapper around this.
+input_event input_manager::get_input_event(WINDOW *win) {
+    previously_pressed_key = 0;
+    // standards note: getch is sometimes required to call refresh
+    // see, e.g., http://linux.die.net/man/3/getch
+    // so although it's non-obvious, that refresh() call (and maybe InvalidateRect?) IS supposed to be there
+
+    if(win == NULL) win = mainwin;
+
+    wrefresh(win);
+
+    if (inputdelay < 0)
+    {
+        do
+        {
+            CheckMessages();
+            if (last_input.type != CATA_INPUT_ERROR) break;
+            SDL_Delay(1);
+        }
+        while (last_input.type == CATA_INPUT_ERROR);
+    }
+    else if (inputdelay > 0)
+    {
+        unsigned long starttime=SDL_GetTicks();
+        unsigned long endtime;
+        bool timedout = false;
+        do
+        {
+            CheckMessages();
+            endtime=SDL_GetTicks();
+            if (last_input.type != CATA_INPUT_ERROR) break;
+            SDL_Delay(1);
+            timedout = endtime >= starttime + inputdelay;
+            if (timedout) {
+                last_input.type = CATA_INPUT_TIMEOUT;
+            }
+        }
+        while (!timedout);
+    }
+    else
+    {
+        CheckMessages();
+    }
+
+    if (last_input.type == CATA_INPUT_MOUSE) {
+        SDL_GetMouseState(&last_input.mouse_x, &last_input.mouse_y);
+    } else if (last_input.type == CATA_INPUT_KEYBOARD) {
+        previously_pressed_key = last_input.get_first_input();
+    }
+
+    return last_input;
+}
+
+bool gamepad_available() {
+    return joystick != NULL;
+}
+
+void rescale_tileset(int size) {
+    #ifdef SDLTILES
+        if (tilecontext != NULL) {
+            tilecontext->set_draw_scale(size);
+            g->init_ui();
+            ClearScreen();
+        }
+    #endif
+}
+
+bool input_context::get_coordinates(WINDOW* capture_win, int& x, int& y) {
+    if(!coordinate_input_received) {
+        return false;
+    }
+
+    if (!capture_win) {
+        capture_win = g->w_terrain;
+    }
+
+    // this contains the font dimensions of the capture_win,
+    // not necessarily the global standard font dimensions.
+    int fw = fontwidth;
+    int fh = fontheight;
+#ifdef SDLTILES
+    // tiles might have different dimensions than standard font
+    if (use_tiles && tilecontext != NULL && capture_win == g->w_terrain) {
+        fw = tilecontext->get_tile_width();
+        fh = tilecontext->get_tile_height();
+    } else
+#endif
+    if (map_font != NULL && capture_win == g->w_terrain) {
+        // map font (if any) might differ from standard font
+        fw = map_font->fontwidth;
+        fh = map_font->fontheight;
+    }
+
+    // Translate mouse coords to map coords based on tile size,
+    // the window position is *always* in standard font dimensions!
+    const int win_left = capture_win->x * fontwidth;
+    const int win_top = capture_win->y * fontheight;
+    // But the size of the window is in the font dimensions of the window.
+    const int win_right = win_left + (capture_win->width * fw);
+    const int win_bottom = win_top + (capture_win->height * fh);
+    // Check if click is within bounds of the window we care about
+    if( coordinate_x < win_left || coordinate_x > win_right ||
+        coordinate_y < win_top || coordinate_y > win_bottom ) {
+        return false;
+    }
+    const int selected_column = (coordinate_x - win_left) / fw;
+    const int selected_row = (coordinate_y - win_top) / fh;
+
+    x = g->ter_view_x - ((capture_win->width / 2) - selected_column);
+    y = g->ter_view_y - ((capture_win->height / 2) - selected_row);
+
+    return true;
+}
+
+int get_terminal_width() {
+    return TERMINAL_WIDTH;
+}
+
+int get_terminal_height() {
+    return TERMINAL_HEIGHT;
+}
+
+BitmapFont::BitmapFont(int w, int h)
+: Font(w, h)
+{
+    memset(ascii, 0x00, sizeof(ascii));
+}
+
+BitmapFont::~BitmapFont()
+{
+    clear();
+}
+
+void BitmapFont::clear()
+{
+    for (size_t a = 0; a < 16; a++) {
+        if (ascii[a] != NULL) {
+            SDL_DestroyTexture(ascii[a]);
+            ascii[a] = NULL;
+        }
+    }
+}
+
+void BitmapFont::load_font(const std::string &typeface)
+{
+    clear();
+    dbg( D_INFO ) << "Loading bitmap font [" + typeface + "]." ;
+    SDL_Surface *asciiload = IMG_Load(typeface.c_str());
+    if (asciiload == NULL) {
+        throw std::runtime_error(IMG_GetError());
+    }
+    if (asciiload->w * asciiload->h < (fontwidth * fontheight * 256)) {
+        SDL_FreeSurface(asciiload);
+        throw std::runtime_error("bitmap for font is to small");
+    }
+    Uint32 key = SDL_MapRGB(asciiload->format, 0xFF, 0, 0xFF);
+    SDL_SetColorKey(asciiload,SDL_TRUE,key);
+    SDL_Surface *ascii_surf[16];
+    ascii_surf[0] = SDL_ConvertSurface(asciiload,format,0);
+    SDL_SetSurfaceRLE(ascii_surf[0], true);
+    SDL_FreeSurface(asciiload);
+
+    for (size_t a = 1; a < 16; ++a) {
+        ascii_surf[a] = SDL_ConvertSurface(ascii_surf[0],format,0);
+        SDL_SetSurfaceRLE(ascii_surf[a], true);
+    }
+
+    for (size_t a = 0; a < 16 - 1; ++a) {
+        SDL_LockSurface(ascii_surf[a]);
+        int size = ascii_surf[a]->h * ascii_surf[a]->w;
+        Uint32 *pixels = (Uint32 *)ascii_surf[a]->pixels;
+        Uint32 color = (windowsPalette[a].r << 16) | (windowsPalette[a].g << 8) | windowsPalette[a].b;
+        for(int i = 0; i < size; i++) {
+            if(pixels[i] == 0xFFFFFF) {
+                pixels[i] = color;
+            }
+        }
+        SDL_UnlockSurface(ascii_surf[a]);
+    }
+    tilewidth = ascii_surf[0]->w / fontwidth;
+
+    //convert ascii_surf to SDL_Texture
+    for(int a = 0; a < 16; ++a) {
+        ascii[a] = SDL_CreateTextureFromSurface(renderer,ascii_surf[a]);
+        SDL_FreeSurface(ascii_surf[a]);
+    }
+}
+
+void BitmapFont::draw_ascii_lines(unsigned char line_id, int drawx, int drawy, int FG) const
+{
+    BitmapFont *t = const_cast<BitmapFont*>(this);
+    switch (line_id) {
+        case LINE_OXOX_C://box bottom/top side (horizontal line)
+            t->OutputChar(0xcd, drawx, drawy, FG);
+            break;
+        case LINE_XOXO_C://box left/right side (vertical line)
+            t->OutputChar(0xba, drawx, drawy, FG);
+            break;
+        case LINE_OXXO_C://box top left
+            t->OutputChar(0xc9, drawx, drawy, FG);
+            break;
+        case LINE_OOXX_C://box top right
+            t->OutputChar(0xbb, drawx, drawy, FG);
+            break;
+        case LINE_XOOX_C://box bottom right
+            t->OutputChar(0xbc, drawx, drawy, FG);
+            break;
+        case LINE_XXOO_C://box bottom left
+            t->OutputChar(0xc8, drawx, drawy, FG);
+            break;
+        case LINE_XXOX_C://box bottom north T (left, right, up)
+            t->OutputChar(0xca, drawx, drawy, FG);
+            break;
+        case LINE_XXXO_C://box bottom east T (up, right, down)
+            t->OutputChar(0xcc, drawx, drawy, FG);
+            break;
+        case LINE_OXXX_C://box bottom south T (left, right, down)
+            t->OutputChar(0xcb, drawx, drawy, FG);
+            break;
+        case LINE_XXXX_C://box X (left down up right)
+            t->OutputChar(0xce, drawx, drawy, FG);
+            break;
+        case LINE_XOXX_C://box bottom east T (left, down, up)
+            t->OutputChar(0xb9, drawx, drawy, FG);
+            break;
+        default:
+            break;
+    }
+}
+
+
+
+
+CachedTTFFont::CachedTTFFont(int w, int h)
+: Font(w, h)
+, font(NULL)
+{
+}
+
+CachedTTFFont::~CachedTTFFont()
+{
+    clear();
+}
+
+void CachedTTFFont::clear()
+{
+    if (font != NULL) {
+        TTF_CloseFont(font);
+        font = NULL;
+    }
+    for (t_glyph_map::iterator a = glyph_cache_map.begin(); a != glyph_cache_map.end(); ++a) {
+        if (a->second != NULL) {
+            SDL_DestroyTexture(a->second);
+        }
+    }
+    glyph_cache_map.clear();
+}
+
+void CachedTTFFont::load_font(std::string typeface, int fontsize)
+{
+    clear();
+    int faceIndex = 0;
+    const std::string sysfnt = find_system_font(typeface, faceIndex);
+    if (!sysfnt.empty()) {
+        typeface = sysfnt;
+        dbg( D_INFO ) << "Using font [" + typeface + "]." ;
+    }
+    //make fontdata compatible with wincurse
+    if(!fexists(typeface.c_str())) {
+        faceIndex = 0;
+        typeface = FILENAMES["fontdir"] + typeface + ".ttf";
+        dbg( D_INFO ) << "Using compatible font [" + typeface + "]." ;
+    }
+    //different default font with wincurse
+    if(!fexists(typeface.c_str())) {
+        faceIndex = 0;
+        typeface = FILENAMES["fontdir"] + "fixedsys.ttf";
+        dbg( D_INFO ) << "Using fallback font [" + typeface + "]." ;
+    }
+    dbg( D_INFO ) << "Loading truetype font [" + typeface + "]." ;
+    if(fontsize <= 0) {
+        fontsize = fontheight - 1;
+    }
+    // SDL_ttf handles bitmap fonts size incorrectly
+    if( typeface.length() > 4 &&
+        strcasecmp(typeface.substr(typeface.length() - 4).c_str(), ".fon") == 0 ) {
+        faceIndex = test_face_size(typeface, fontsize, faceIndex);
+    }
+    font = TTF_OpenFontIndex(typeface.c_str(), fontsize, faceIndex);
+    if (font == NULL) {
+        throw std::runtime_error(TTF_GetError());
+    }
+    TTF_SetFontStyle(font, TTF_STYLE_NORMAL);
+}
+
+int map_font_width() {
+#ifdef SDLTILES
+    if (use_tiles && tilecontext != NULL) {
+        return tilecontext->get_tile_width();
+    }
+#endif
+    return (map_font != NULL ? map_font : font)->fontwidth;
+}
+
+int map_font_height() {
+#ifdef SDLTILES
+    if (use_tiles && tilecontext != NULL) {
+        return tilecontext->get_tile_height();
+    }
+#endif
+    return (map_font != NULL ? map_font : font)->fontheight;
+}
+
+int overmap_font_width() {
+    return (overmap_font != NULL ? overmap_font : font)->fontwidth;
+}
+
+int overmap_font_height() {
+    return (overmap_font != NULL ? overmap_font : font)->fontheight;
+}
+
+void to_map_font_dimension(int &w, int &h) {
+    w = (w * fontwidth) / map_font_width();
+    h = (h * fontheight) / map_font_height();
+}
+
+void from_map_font_dimension(int &w, int &h) {
+    w = (w * map_font_width() + fontwidth - 1) / fontwidth;
+    h = (h * map_font_height() + fontheight - 1) / fontheight;
+}
+
+void to_overmap_font_dimension(int &w, int &h) {
+    w = (w * fontwidth) / overmap_font_width();
+    h = (h * fontheight) / overmap_font_height();
+}
+
+bool is_draw_tiles_mode() {
+    return use_tiles;
+}
+
+struct music_playlist {
+    // list of filenames relative to the soundpack location
+    std::vector<std::string> files;
+    std::vector<int> volumes;
+    bool shuffle;
+
+    music_playlist() : shuffle(false) {
+    }
+};
+
+std::map<std::string, music_playlist> playlists;
+
+#ifdef SDL_SOUND
+
+void musicFinished();
+
+void play_music_file(std::string filename, int volume) {
+    const std::string path = (FILENAMES["datadir"] + "/sound/" + filename);
+    current_music = Mix_LoadMUS(path.c_str());
+    if( current_music == nullptr ) {
+        dbg( D_ERROR ) << "Failed to load audio file " << path << ": " << Mix_GetError();
+        return;
+    }
+    Mix_VolumeMusic(volume * OPTIONS["MUSIC_VOLUME"] / 100);
+    if( Mix_PlayMusic( current_music, 0 ) != 0 ) {
+        dbg( D_ERROR ) << "Starting playlist " << path << " failed: " << Mix_GetError();
+        return;
+    }
+    Mix_HookMusicFinished(musicFinished);
+}
+
+/** Callback called when we finish playing music. */
+void musicFinished() {
+    Mix_HaltMusic();
+    Mix_FreeMusic(current_music);
+    current_music = NULL;
+
+    // Load the next file to play.
+    current_playlist_at++;
+
+    // Wrap around if we reached the end of the playlist.
+    if(current_playlist_at >= (int)playlists[current_playlist].files.size()) {
+        current_playlist_at = 0;
+    }
+
+    std::string filename = playlists[current_playlist].files[current_playlist_at];
+    play_music_file(filename, playlists[current_playlist].volumes[current_playlist_at]);
+}
+#endif
+
+void play_music(std::string playlist) {
+#ifdef SDL_SOUND
+
+    if(playlists[playlist].files.size() == 0) {
+        return;
+    }
+
+    // Don't interrupt playlist that's already playing.
+    if(playlist == current_playlist) {
+        return;
+    }
+
+    std::string filename = playlists[playlist].files[0];
+    int volume = playlists[playlist].volumes[0];
+
+    current_playlist = playlist;
+    current_playlist_at = 0;
+
+    play_music_file(filename, volume);
+#else
+    (void)playlist;
+#endif
+}
+
+void load_soundset() {
+    std::string location = FILENAMES["datadir"] + "/sound/soundset.json";
+    std::ifstream jsonstream(location.c_str(), std::ifstream::binary);
+    if (jsonstream.good()) {
+        JsonIn json(jsonstream);
+        JsonObject config = json.get_object();
+        JsonArray playlists_ = config.get_array("playlists");
+
+        for(int i=0; i < (int)playlists_.size(); i++) {
+            JsonObject playlist = playlists_.get_object(i);
+
+            std::string playlist_id = playlist.get_string("id");
+            music_playlist playlist_to_load;
+            playlist_to_load.shuffle = playlist.get_bool("shuffle", false);
+
+            JsonArray playlist_files = playlist.get_array("files");
+            for(int j=0; j < (int)playlist_files.size(); j++) {
+                JsonObject entry = playlist_files.get_object(j);
+                playlist_to_load.files.push_back(entry.get_string("file"));
+                playlist_to_load.volumes.push_back(entry.get_int("volume"));
+            }
+
+            playlists[playlist_id] = playlist_to_load;
+        }
+    }
+}
+
+#endif // TILES
