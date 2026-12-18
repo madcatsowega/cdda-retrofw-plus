@@ -72,3 +72,9 @@ This builds `cataclysm.opk` using `-comp gzip` SquashFS compression.
 
 - Upstream game: [**CleverRaven/Cataclysm-DDA**](https://github.com/CleverRaven/Cataclysm-DDA) (`0.C` Cooper), licensed under **CC-BY-SA 3.0**.
 - RetroFW 2.3+ SDL2 frontend & 40×30 handheld UI patches follow the same **CC-BY-SA 3.0** license.
+
+---
+
+## About This Project
+
+This is a personal hobby project built for my own RS-97 Plus using AI-assisted workflows, with all features and builds tested on real hardware. I'm sharing it as-is in case others find it useful, but I'm not accepting pull requests or providing ongoing support / issue triage. Feel free to fork the repository and adapt it however you like!
